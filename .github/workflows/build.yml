@@ -33,6 +33,9 @@ jobs:
           dnf -y install gcc binutils make bc bison flex openssl-devel elfutils-libelf-devel \
             dwarves zstd xz cpio patch curl perl-interpreter python3 findutils diffutils gawk \
             grep sed coreutils hostname gzip tar kmod git gh jq
+          # The image's zstd stays at its version while libzstd-devel upgrades libzstd, and a zstd binary
+          # refuses a newer library, so the cache step could not unpack the kernel sources.
+          dnf -y upgrade zstd
 
       - uses: actions/checkout@v4
 
