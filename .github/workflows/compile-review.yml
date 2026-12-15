@@ -1,0 +1,45 @@
+# Compile check of rsinput with cerroverb/armada review-945's patches, for Armada main's newest kernel.
+# Publishes nothing: the module is a workflow artifact only.
+name: Compile review branch
+on:
+  push:
+    branches: [compile-review]
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: fedora:44
+    steps:
+      - name: Install build tools
+        run: |
+          dnf -y install gcc binutils make bc bison flex openssl-devel elfutils-libelf-devel \
+            dwarves zstd xz cpio patch curl perl-interpreter python3 findutils diffutils gawk \
+            grep sed coreutils hostname gzip tar kmod git
+      - uses: actions/checkout@v4
+      - name: Fetch Armada and the review branch
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/armada-os/armada.git armada
+          git -C armada fetch --filter=blob:none origin main
+          git -C armada remote add fork https://github.com/cerroverb/armada.git
+          git -C armada fetch --filter=blob:none fork review-945 rsinput-report-rate
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p patches out
+          for ref in fork/rsinput-report-rate fork/review-945; do
+            base=$(git -C armada merge-base origin/main $ref)
+            for name in $(comm -13 <(git -C armada show $base:packages/kernel/patches/series | sed 's/#.*//' | awk 'NF{print $1}' | sort) \
+                                   <(git -C armada show $ref:packages/kernel/patches/series | sed 's/#.*//' | awk 'NF{print $1}' | sort)); do
+              git -C armada show "$ref:packages/kernel/patches/$name" > "patches/$name"
+            done
+          done
+          ls patches
+          commit=$(git -C armada rev-parse origin/main)
+          KCFLAGS=-Werror ./build-module.sh armada "$commit" patches out/rsinput.ko 2>&1 | tee out/build.log
+          modinfo out/rsinput.ko | grep -E "vermagic|parm:" | tee -a out/build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsinput-review
+          path: out/
