@@ -28,7 +28,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p patches out
-          for ref in fork/rsinput-report-rate fork/review-945; do
+          # review-patches/, when present, replaces the review branch's patches
+          refs="fork/rsinput-report-rate"; ls review-patches/*.patch >/dev/null 2>&1 && cp review-patches/*.patch patches/ || refs="$refs fork/review-945"
+          for ref in $refs; do
             base=$(git -C armada merge-base origin/main $ref)
             for name in $(comm -13 <(git -C armada show $base:packages/kernel/patches/series | sed 's/#.*//' | awk 'NF{print $1}' | sort) \
                                    <(git -C armada show $ref:packages/kernel/patches/series | sed 's/#.*//' | awk 'NF{print $1}' | sort)); do
