@@ -82,8 +82,14 @@ jobs:
 
       # The newest kernel failed, mostly because an Armada change moved the code a PR patch touches.
       # Claude Code rebases the patches onto it, and the run builds again with the repair.
+      - name: Prepare the repair
+        if: steps.build.outcome == 'failure' && hashFiles('out/newest-commit') != '' && env.HAS_CLAUDE == 'true'
+        run: |
+          cp -r out/patches repair-patches
+          # Fails as the build did, and leaves work/tree and .build-error.log for the repair.
+          bash try-build.sh || true
+
       - name: Repair the patches (Claude Code)
-        id: repair
         if: steps.build.outcome == 'failure' && hashFiles('out/newest-commit') != '' && env.HAS_CLAUDE == 'true'
         uses: anthropics/claude-code-action@v1
         with:
