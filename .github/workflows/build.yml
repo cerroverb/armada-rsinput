@@ -4,11 +4,23 @@ on:
   schedule:
     - cron: "17 */3 * * *"
   workflow_dispatch:
+    inputs:
+      report_ref:
+        description: "cerroverb/armada ref to build as rsinput-report-rate (tests use an old commit)"
+        default: rsinput-report-rate
+      direct_ref:
+        description: "cerroverb/armada ref to build as direct-controller-mode"
+        default: direct-controller-mode
+      dry_run:
+        description: "Build and repair only: no commit, issue or release upload"
+        type: boolean
+        default: false
   push:
     branches: [main]
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: build
@@ -26,13 +38,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RELEASE: modules
+      DRY_RUN: ${{ inputs.dry_run || false }}
+      HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+      GIT_AUTHOR_NAME: cerroverb
+      GIT_AUTHOR_EMAIL: 84094990+cerroverb@users.noreply.github.com
+      GIT_COMMITTER_NAME: cerroverb
+      GIT_COMMITTER_EMAIL: 84094990+cerroverb@users.noreply.github.com
     steps:
       - name: Install build tools
         # The packages Armada's packages/kernel/build.sh installs, plus git, gh and jq.
         run: |
           dnf -y install gcc binutils make bc bison flex openssl-devel elfutils-libelf-devel \
             dwarves zstd xz cpio patch curl perl-interpreter python3 findutils diffutils gawk \
-            grep sed coreutils hostname gzip tar kmod git gh jq
+            grep sed coreutils hostname gzip tar kmod git gh jq nodejs unzip
           # The image's zstd stays at its version while libzstd-devel upgrades libzstd, and a zstd binary
           # refuses a newer library, so the cache step could not unpack the kernel sources.
           dnf -y upgrade zstd
@@ -44,7 +62,9 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/armada-os/armada.git armada
           git -C armada fetch --filter=blob:none origin main
           git -C armada remote add fork https://github.com/cerroverb/armada.git
-          git -C armada fetch --filter=blob:none fork rsinput-report-rate direct-controller-mode
+          git -C armada fetch --filter=blob:none fork \
+            "${{ inputs.report_ref || 'rsinput-report-rate' }}:refs/remotes/fork/rsinput-report-rate" \
+            "${{ inputs.direct_ref || 'direct-controller-mode' }}:refs/remotes/fork/direct-controller-mode"
 
       - name: Cache kernel sources
         uses: actions/cache@v4
@@ -53,10 +73,57 @@ jobs:
           key: kernel-sources-${{ hashFiles('build-module.sh') }}
 
       - name: Build modules and index
+        id: build
+        continue-on-error: true
         run: |
           mkdir -p out
-          gh release download "$RELEASE" -p index.json -D work 2>/dev/null || true
+          gh release download "$RELEASE" -p index.json -D work --clobber 2>/dev/null || true
           python3 update-index.py armada work/index.json out
+
+      # The newest kernel failed, mostly because an Armada change moved the code a PR patch touches.
+      # Claude Code rebases the patches onto it, and the run builds again with the repair.
+      - name: Repair the patches (Claude Code)
+        id: repair
+        if: steps.build.outcome == 'failure' && hashFiles('out/newest-commit') != '' && env.HAS_CLAUDE == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          settings: '{"env": {"BASH_DEFAULT_TIMEOUT_MS": "3600000", "BASH_MAX_TIMEOUT_MS": "3600000"}}'
+          prompt: |
+            This repository builds the rsinput kernel module for Armada images with extra patches from two open Armada PRs. The build for the newest Armada commit (in out/newest-commit) failed, mostly because an Armada kernel patch changed the code a PR patch touches. Read .build-error.log first: its end says which patch failed and where.
+            Rebase the failing patches in repair-patches/ onto Armada's current tree so each keeps exactly its behaviour. work/tree is that commit's kernel source with only Armada's patches, as a git repository: apply the patch there, fix the rejected hunks by hand, and write the result back over the patch file with git -C work/tree diff, keeping the patch's From, Subject and description lines. Read Armada's new patches in armada/packages/kernel/patches with git -C armada log and git -C armada show to learn why the code moved. Change only files in repair-patches/, add no behaviour and change nothing unrelated to the failure. If the cause is not a patch that stopped applying or compiling (a download, the runner), change nothing and say why.
+            After each fix run exactly `bash try-build.sh`. It rebuilds work/tree from scratch, writes the whole output to .build-error.log and prints its end. Repeat until it prints BUILD OK.
+          claude_args: >-
+            --allowedTools "Read,Edit,Write,Grep,Glob,Bash(bash try-build.sh),Bash(git -C work/tree:*),Bash(git -C armada log:*),Bash(git -C armada show:*),Bash(patch:*),Bash(diff:*),Bash(cp:*)"
+            --disallowedTools "Bash(git push:*),Bash(git commit:*),Bash(curl:*),Bash(gh:*)"
+
+      - name: Check and build the repair
+        if: steps.build.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          [ -f out/newest-commit ] || { echo "::error::The build failed before the newest kernel (see the Build modules and index step)"; exit 1; }
+          [ "$HAS_CLAUDE" = true ] || { echo "::error::The newest kernel failed to build and there is no CLAUDE_CODE_OAUTH_TOKEN for a repair"; exit 1; }
+          bash try-build.sh
+          ./record-repairs.sh
+          rm -rf out/*.ko out/newest-commit
+          python3 update-index.py armada work/index.json out
+
+      - name: Commit the repairs
+        # A repair is kept in repairs/ until the PR branches change. Stale repairs are deleted by update-index.py.
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          [ -d repairs ] || git ls-files --error-unmatch repairs >/dev/null 2>&1 || exit 0
+          git add -A repairs
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Repair the PR patches for Armada $(git -C armada rev-parse --short origin/main)"
+          git push origin HEAD:main
+          if [ "${{ steps.build.outcome }}" = failure ]; then
+            gh issue create --title "PR patches repaired for Armada $(git -C armada rev-parse --short origin/main)" \
+              --body "The newest Armada kernel broke the PR patches and they were rebased in $(git rev-parse --short HEAD). The PR branches need the same rebase."
+          fi
 
       - name: Keep the schedule alive
         # GitHub turns scheduled workflows off after 60 days without a commit in a public repository.
@@ -72,6 +139,7 @@ jobs:
           fi
 
       - name: Publish
+        if: env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
           # The GitHub API sometimes answers 500; each call gets four tries.
