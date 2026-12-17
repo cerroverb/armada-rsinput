@@ -95,6 +95,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
+          show_full_output: true
           settings: '{"env": {"BASH_DEFAULT_TIMEOUT_MS": "3600000", "BASH_MAX_TIMEOUT_MS": "3600000"}}'
           prompt: |
             This repository builds the rsinput kernel module for Armada images with extra patches from two open Armada PRs. The build for the newest Armada commit (in out/newest-commit) failed, mostly because an Armada kernel patch changed the code a PR patch touches. Read .build-error.log first: its end says which patch failed and where.
