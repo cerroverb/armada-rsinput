@@ -25,6 +25,14 @@ series=$(sed 's/#.*//' "$kernel/patches/series" | awk 'NF {print $1}')
 for p in $series; do
     patch -p1 -s --forward --no-backup-if-mismatch < "$kernel/patches/$p"
 done
+# KEEP_SRC=DIR keeps a git copy of the tree with only Armada's patches, for the repair step to rebase onto.
+if [ -n "${KEEP_SRC:-}" ]; then
+    rm -rf "$KEEP_SRC"
+    cp -a "$src" "$KEEP_SRC"
+    git -C "$KEEP_SRC" init -q
+    git -C "$KEEP_SRC" add -A
+    git -C "$KEEP_SRC" -c user.name=armada -c user.email=armada@localhost commit -q -m "Armada $commit"
+fi
 for p in "$patch_dir"/*.patch; do
     if grep -qx "$(basename "$p")" <<<"$series"; then
         echo "already in Armada: $(basename "$p")"

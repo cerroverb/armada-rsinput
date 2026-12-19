@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "17 */3 * * *"
   workflow_dispatch:
+    inputs:
+      report_ref:
+        description: "cerroverb/armada ref to build as rsinput-report-rate (tests use an old commit)"
+        default: rsinput-report-rate
+      direct_ref:
+        description: "cerroverb/armada ref to build as direct-controller-mode"
+        default: direct-controller-mode
+      dry_run:
+        description: "Build and repair only: no commit, issue or release upload"
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -26,6 +37,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RELEASE: modules
+      DRY_RUN: ${{ inputs.dry_run || false }}
+      GIT_AUTHOR_NAME: cerroverb
+      GIT_AUTHOR_EMAIL: 84094990+cerroverb@users.noreply.github.com
+      GIT_COMMITTER_NAME: cerroverb
+      GIT_COMMITTER_EMAIL: 84094990+cerroverb@users.noreply.github.com
     steps:
       - name: Install build tools
         # The packages Armada's packages/kernel/build.sh installs, plus git, gh and jq.
@@ -44,7 +60,9 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/armada-os/armada.git armada
           git -C armada fetch --filter=blob:none origin main
           git -C armada remote add fork https://github.com/cerroverb/armada.git
-          git -C armada fetch --filter=blob:none fork rsinput-report-rate direct-controller-mode
+          git -C armada fetch --filter=blob:none fork \
+            "${{ inputs.report_ref || 'rsinput-report-rate' }}:refs/remotes/fork/rsinput-report-rate" \
+            "${{ inputs.direct_ref || 'direct-controller-mode' }}:refs/remotes/fork/direct-controller-mode"
 
       - name: Cache kernel sources
         uses: actions/cache@v4
@@ -52,11 +70,25 @@ jobs:
           path: work/cache
           key: kernel-sources-${{ hashFiles('build-module.sh') }}
 
+      # A newest kernel that breaks the PR patches fails the run. The daily repair task (a cloud
+      # Claude Code session) then rebases them into repairs/ with try-build.sh and record-repairs.sh.
       - name: Build modules and index
         run: |
           mkdir -p out
-          gh release download "$RELEASE" -p index.json -D work 2>/dev/null || true
+          gh release download "$RELEASE" -p index.json -D work --clobber 2>/dev/null || true
           python3 update-index.py armada work/index.json out
+
+      - name: Commit removed repairs
+        # A repair is kept in repairs/ until the PR branches change. Stale repairs are deleted by update-index.py.
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          [ -d repairs ] || git ls-files --error-unmatch repairs >/dev/null 2>&1 || exit 0
+          git add -A repairs
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Remove repairs the PR branches have replaced"
+          git push origin HEAD:main
 
       - name: Keep the schedule alive
         # GitHub turns scheduled workflows off after 60 days without a commit in a public repository.
@@ -72,6 +104,7 @@ jobs:
           fi
 
       - name: Publish
+        if: env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
           # The GitHub API sometimes answers 500; each call gets four tries.

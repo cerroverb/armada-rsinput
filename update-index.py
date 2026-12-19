@@ -18,9 +18,11 @@ COMMITS_PER_BRANCH = 300
 PR_BRANCHES = ("rsinput-report-rate", "direct-controller-mode")
 SERIES = "packages/kernel/patches/series"
 MAX_BUILDS_PER_RUN = 4
+# Rebased copies of PR patches made by the repair step of the workflow.
 
 armada, old_index_path, out_dir = sys.argv[1:4]
 here = os.path.dirname(os.path.abspath(__file__))
+REPAIR_DIR = os.path.join(here, "repairs")
 
 
 def git(*args):
@@ -43,12 +45,46 @@ def pr_patches():
     return patches
 
 
-patches = pr_patches()
+def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def apply_repairs(patches):
+    """Swaps in repairs/<name> for a PR patch whose text matches repairs/<name>.from, the sha256 of the
+    PR patch it was made from. A repair whose PR patch has changed since is stale and is deleted."""
+    repaired = dict(patches)
+    if not os.path.isdir(REPAIR_DIR):
+        return repaired
+    for entry in sorted(os.listdir(REPAIR_DIR)):
+        if not entry.endswith(".patch"):
+            continue
+        path = os.path.join(REPAIR_DIR, entry)
+        with open(path + ".from") as f:
+            source = f.read().strip()
+        if entry in patches and sha256(patches[entry]) == source:
+            with open(path) as f:
+                repaired[entry] = f.read()
+            print(f"repaired patch used: {entry}")
+        else:
+            os.remove(path)
+            os.remove(path + ".from")
+            print(f"stale repair removed: {entry}")
+    return repaired
+
+
+def write_patches(directory, texts):
+    os.makedirs(directory, exist_ok=True)
+    for name, text in texts.items():
+        with open(os.path.join(directory, name), "w") as f:
+            f.write(text)
+
+
+pr_texts = pr_patches()
+# The PR patches as the branches hold them, for the repair step to compare against.
+write_patches(os.path.join(out_dir, "pr-patches"), pr_texts)
+patches = apply_repairs(pr_texts)
 patch_dir = os.path.join(out_dir, "patches")
-os.makedirs(patch_dir, exist_ok=True)
-for name, text in patches.items():
-    with open(os.path.join(patch_dir, name), "w") as f:
-        f.write(text)
+write_patches(patch_dir, patches)
 patch_hash = hashlib.sha256("".join(n + patches[n] for n in sorted(patches)).encode()).hexdigest()
 
 # The parts of packages/kernel that can change the module. Device trees and notes cannot.
@@ -99,6 +135,9 @@ for commit, (key, tree) in images.items():
     except subprocess.CalledProcessError:
         # The newest kernel is the one devices update to, so its failure fails the run.
         if key == newest_key:
+            # The repair step rebuilds this commit with try-build.sh.
+            with open(os.path.join(out_dir, "newest-commit"), "w") as f:
+                f.write(commit + "\n")
             raise
         print(f"build failed for {commit} ({key}), recorded and skipped from now on")
         failed[key] = commit
