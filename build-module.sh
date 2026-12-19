@@ -46,7 +46,8 @@ make -s -j"$(nproc)" modules_prepare
 
 mod=$work/mod
 mkdir "$mod"
-cp drivers/input/joystick/rsinput.c "$mod/"
+# RSINPUT_SOURCE builds another driver source against this tree (branch thorch-compile only).
+cp "${RSINPUT_SOURCE:-drivers/input/joystick/rsinput.c}" "$mod/rsinput.c"
 echo 'obj-m := rsinput.o' > "$mod/Kbuild"
 # Without a full kernel build there is no Module.symvers, so modpost cannot see the
 # kernel's exports. Armada builds with MODVERSIONS off, so the kernel resolves them when

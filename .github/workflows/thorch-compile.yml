@@ -1,0 +1,62 @@
+name: Compile Thorch's rsinput
+
+# Branch-only check: builds thorch/rsinput.c (Thorch's driver with 1066) against Linux 7.3.5, the kernel Thorch
+# uses, and against Armada's newest kernel for a test on a Thor running Armada. Artifact only, never the release.
+on:
+  push:
+    branches: [thorch-compile]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: fedora:44
+    steps:
+      - name: Install build tools
+        run: |
+          dnf -y install gcc binutils make bc bison flex openssl-devel elfutils-libelf-devel \
+            dwarves zstd xz cpio patch curl perl-interpreter python3 findutils diffutils gawk \
+            grep sed coreutils hostname gzip tar kmod git
+          dnf -y upgrade zstd
+
+      - uses: actions/checkout@v4
+
+      - name: Linux 7.3.5 (Thorch's kernel version)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o linux.tar.gz https://github.com/gregkh/linux/archive/refs/tags/v7.3.5.tar.gz
+          tar -xf linux.tar.gz
+          cd linux-7.3.5
+          make -s defconfig
+          ./scripts/config -m CONFIG_SERIAL_DEV_BUS -e CONFIG_INPUT_JOYSTICK -e CONFIG_INPUT_FF_MEMLESS
+          make -s olddefconfig
+          make -s -j"$(nproc)" modules_prepare
+          mkdir ../mod-735
+          cp ../thorch/rsinput.c ../mod-735/
+          echo 'obj-m := rsinput.o' > ../mod-735/Kbuild
+          make -s -j"$(nproc)" M=../mod-735 KBUILD_MODPOST_WARN=1 W=1 modules 2>&1 | tee ../build-735.log
+          test -f ../mod-735/rsinput.ko
+          ! grep -E 'rsinput\.c:[0-9]+:[0-9]+: (warning|error)' ../build-735.log
+
+      - name: Armada's newest kernel (Thor test module)
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/armada-os/armada.git armada
+          commit=$(git -C armada rev-parse origin/main)
+          mkdir -p no-patches
+          RSINPUT_SOURCE=$PWD/thorch/rsinput.c ./build-module.sh armada "$commit" no-patches out/rsinput-thorch-armada.ko
+          modinfo out/rsinput-thorch-armada.ko | grep -E 'vermagic|parm'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thorch-rsinput
+          path: |
+            mod-735/rsinput.ko
+            build-735.log
+            out/rsinput-thorch-armada.ko
