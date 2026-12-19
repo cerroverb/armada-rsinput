@@ -25,6 +25,7 @@ series=$(sed 's/#.*//' "$kernel/patches/series" | awk 'NF {print $1}')
 for p in $series; do
     patch -p1 -s --forward --no-backup-if-mismatch < "$kernel/patches/$p"
 done
+shopt -s nullglob
 for p in "$patch_dir"/*.patch; do
     if grep -qx "$(basename "$p")" <<<"$series"; then
         echo "already in Armada: $(basename "$p")"
