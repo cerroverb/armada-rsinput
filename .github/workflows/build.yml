@@ -85,6 +85,8 @@ jobs:
       - name: Prepare the repair
         if: steps.build.outcome == 'failure' && hashFiles('out/newest-commit') != '' && env.HAS_CLAUDE == 'true'
         run: |
+          # The container runs as root on a runner-owned checkout, and claude-code-action configures git there.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cp -r out/patches repair-patches
           # Fails as the build did, and leaves work/tree and .build-error.log for the repair.
           bash try-build.sh || true
@@ -102,6 +104,7 @@ jobs:
             Rebase the failing patches in repair-patches/ onto Armada's current tree so each keeps exactly its behaviour. work/tree is that commit's kernel source with only Armada's patches, as a git repository: apply the patch there, fix the rejected hunks by hand, and write the result back over the patch file with git -C work/tree diff, keeping the patch's From, Subject and description lines. Read Armada's new patches in armada/packages/kernel/patches with git -C armada log and git -C armada show to learn why the code moved. Change only files in repair-patches/, add no behaviour and change nothing unrelated to the failure. If the cause is not a patch that stopped applying or compiling (a download, the runner), change nothing and say why.
             After each fix run exactly `bash try-build.sh`. It rebuilds work/tree from scratch, writes the whole output to .build-error.log and prints its end. Repeat until it prints BUILD OK.
           claude_args: >-
+            --model claude-opus-5-5
             --allowedTools "Read,Edit,Write,Grep,Glob,Bash(bash try-build.sh),Bash(git -C work/tree:*),Bash(git -C armada log:*),Bash(git -C armada show:*),Bash(patch:*),Bash(diff:*),Bash(cp:*)"
             --disallowedTools "Bash(git push:*),Bash(git commit:*),Bash(curl:*),Bash(gh:*)"
 
