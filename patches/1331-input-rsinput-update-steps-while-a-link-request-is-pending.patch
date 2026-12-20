@@ -1,0 +1,146 @@
+From 0e9e52a45ee7848371e86c0356a74c7db2fbe6be Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0000
+Subject: [PATCH] input: rsinput: update steps while a link request is pending
+
+On an Odin 3 Portal whose firmware sent a link speed reply the host did
+not get whole, a load with link_baud=1000000 and mcu_update=1 had
+enter_bootloader and flash end with ENODEV, and flash after power_cycle
+with EPERM. Loaded without link_baud, the same steps worked.
+
+ENODEV is rsinput_mcu_detect() getting no GET_VERSION answer in 2 s
+(MCU_SIDE_SILENT in enter_bootloader and in flash). EPERM is flash
+refusing while the application answers, which follows from
+enter_bootloader not having run.
+
+What the code shows:
+- The retry runs only under step_lock (trylock), and a step cancels it
+  synchronously while holding step_lock. A pending retry gives EBUSY or
+  nothing, never ENODEV.
+- After an OK reply the host missed, the MCU stays at the new rate for
+  its 200 ms commit window and ignores line errors there
+  (odin3-mcu-firmware mod/src/link/link_speed.c). A step started inside
+  it sends its first frames at 115200 to an MCU at the faster rate.
+- rsinput_link_default() left the host at the faster rate when the MCU
+  did not answer the request for 115200, although its comment says the
+  host goes to 115200 anyway. A step then ran at the wrong rate.
+- After any step the link stayed at 115200 until the module was
+  reloaded.
+
+Now:
+- After an unanswered request for a faster rate, a step waits until
+  MCU_LINK_FALLBACK_MS after it before its first frame.
+- Without an answer to the request for 115200 the host goes to 115200.
+- A step at 115200 that ends with the application answering asks for
+  link_baud again as at power on (two requests, then the later ones). A
+  retry cancelled by mcu_status, which runs at the current rate, is put
+  back.
+- Retries, the link watch and steps stay serialised by step_lock, so no
+  request is on the line during power_cycle.
+
+The repository has no driver test harness. The MCU model of
+odin3-mcu-firmware (mod/test/run_tests.py, Line model, step 8 image with
+the unpadded reply) answers no GET_VERSION while it sits at 1000000 after
+the missed reply and answers again after its fallback at 201 ms. Why the
+Portal MCU did not answer for 2 s twice is not established, the kernel
+log of that load would show it. Without link_baud nothing changes.
+---
+ drivers/input/joystick/rsinput.c | 32 +++++++++++++++++++++++++++-----
+ 1 file changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 479f8847d..fb37bfb28 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -415,6 +415,8 @@ struct rsinput_driver {
+     bool link_failed;
+     unsigned int link_retries;
+     struct delayed_work link_retry;
++    /* jiffies until which an OK reply the host missed can keep the MCU at link_target. */
++    unsigned long link_unsure_until;
+     /* jiffies of the last frame with a valid checksum. */
+     unsigned long last_frame;
+     struct delayed_work link_watch;
+@@ -1108,6 +1110,8 @@ static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate)
+     if (error) {
+         dev_info(dev, "mcu does not answer the link speed request (%d), link stays at %u baud\n",
+                  error, drv->link_rate);
++        if (rate != MCU_BAUD_DEFAULT)
++            drv->link_unsure_until = jiffies + msecs_to_jiffies(MCU_LINK_FALLBACK_MS);
+         return error;
+     }
+     if (mcu->reply_len < MCU_LINK_REPLY_LEN || mcu->reply[1] != MCU_LINK_SPEED_OK ||
+@@ -1173,7 +1177,7 @@ static void rsinput_link_start(struct rsinput_driver *drv)
+     mutex_unlock(&drv->mcu.step_lock);
+ }
+ 
+-/* A running update step owns the link and ends the retries until the next power on. */
++/* A running update step holds step_lock and cancels this; the step asks again when it ends. */
+ static void rsinput_link_retry(struct work_struct *work)
+ {
+     struct rsinput_driver *drv = container_of(to_delayed_work(work), struct rsinput_driver, link_retry);
+@@ -1191,10 +1195,22 @@ static void rsinput_link_retry(struct work_struct *work)
+  */
+ static void rsinput_link_default(struct rsinput_driver *drv)
+ {
+-    if (drv->link_rate == MCU_BAUD_DEFAULT)
++    if (drv->link_rate != MCU_BAUD_DEFAULT) {
++        cancel_delayed_work_sync(&drv->link_watch);
++        if (rsinput_link_switch(drv, MCU_BAUD_DEFAULT))
++            rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
++    }
++    if (time_before(jiffies, drv->link_unsure_until))
++        msleep(jiffies_to_msecs(drv->link_unsure_until - jiffies));
++}
++
++/* After a step at 115200 that ends with the application answering: the request of a power on again. */
++static void rsinput_link_resume(struct rsinput_driver *drv)
++{
++    if (!drv->link_target || drv->link_failed)
+         return;
+-    cancel_delayed_work_sync(&drv->link_watch);
+-    rsinput_link_switch(drv, MCU_BAUD_DEFAULT);
++    drv->link_retries = 0;
++    rsinput_link_ask(drv, 2);
+ }
+ 
+ /*
+@@ -1774,6 +1790,7 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+ {
+     struct rsinput_mcu *mcu = &drv->mcu;
+     struct device *dev = &drv->serdev->dev;
++    bool retry_pending;
+     int error;
+ 
+     mcu->step = step->word;
+@@ -1782,7 +1799,7 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+     dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
+     WRITE_ONCE(mcu->last_rx, jiffies);
+     WRITE_ONCE(mcu->owns_link, true);
+-    cancel_delayed_work_sync(&drv->link_retry);
++    retry_pending = cancel_delayed_work_sync(&drv->link_retry);
+     rsinput_release_inputs(drv);
+     if (!step->current_rate)
+         rsinput_link_default(drv);
+@@ -1793,6 +1810,10 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+     mcu->result = error;
+     dev_info(dev, "mcu_update %s: result %d, mcu %s \"%s\", input path restored\n",
+              step->word, error, rsinput_mcu_side_name(mcu->side), mcu->version);
++    if (!step->current_rate && !error && mcu->side == MCU_SIDE_APP)
++        rsinput_link_resume(drv);
++    else if (step->current_rate && retry_pending)
++        schedule_delayed_work(&drv->link_retry, 0);
+     return error;
+ }
+ 
+@@ -2119,6 +2140,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
+     INIT_DELAYED_WORK(&drv->link_watch, rsinput_link_watch);
+     INIT_DELAYED_WORK(&drv->link_retry, rsinput_link_retry);
+     drv->link_rate = MCU_BAUD_DEFAULT;
++    drv->link_unsure_until = jiffies;
+     if (link_baud && !rsinput_link_rate_supported(link_baud))
+         dev_warn(&serdev->dev, "link_baud %u not supported, link stays at %u\n", link_baud, MCU_BAUD_DEFAULT);
+     else
+-- 
+2.56.1
+
