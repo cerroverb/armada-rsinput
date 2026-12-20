@@ -1,0 +1,108 @@
+From bdc66d1b1c52b07ebe1d0e18d92adf444e9576dc Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:11:46 +0000
+Subject: [PATCH] input: rsinput: report_rate attribute with the test path
+
+The report rate of the controller MCU could so far only be estimated on
+a device from the UART interrupt rate. With mcu_update set, add a
+read-only attribute report_rate that counts the report frames with a
+valid checksum that reach the input device over the next second and
+returns the count per second. The read waits one second. The receive
+path only gains a counter increment.
+
+Without mcu_update nothing changes.
+---
+ drivers/input/joystick/rsinput.c | 39 +++++++++++++++++++++++++++++---
+ 1 file changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 154ff5f6c..062acc4fe 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -16,6 +16,8 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/init.h>
+ #include <linux/input.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/minmax.h>
+@@ -374,6 +376,8 @@ struct rsinput_driver {
+     /* jiffies of the last frame with a valid checksum. */
+     unsigned long last_frame;
+     struct delayed_work link_watch;
++    /* Report frames with a valid checksum given to the input device, for report_rate. */
++    unsigned int report_frames;
+ };
+ 
+ static const unsigned int keymap[] = {
+@@ -883,10 +887,13 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+             }
+         } else {
+             WRITE_ONCE(drv->last_frame, jiffies);
+-            if (to_mcu)
++            if (to_mcu) {
+                 rsinput_mcu_frame(drv, frame, payload_length);
+-            else
++            } else {
++                if (frame[FRAME_POS_CMD] == CMD_STATUS)
++                    WRITE_ONCE(drv->report_frames, drv->report_frames + 1);
+                 rsinput_process_data(drv, frame, frame_length);
++            }
+         }
+ 
+         consumed += frame_length;
+@@ -1675,6 +1682,27 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
+ }
+ static DEVICE_ATTR_ADMIN_RW(mcu_update);
+ 
++#define REPORT_RATE_WINDOW_MS 1000
++
++/*
++ * Report frames per second, counted over the next REPORT_RATE_WINDOW_MS
++ * (the read waits that long). Only frames with a valid checksum that reach
++ * the input device count.
++ */
++static ssize_t report_rate_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++    struct rsinput_driver *drv = dev_get_drvdata(dev);
++    unsigned int first = READ_ONCE(drv->report_frames), frames;
++    ktime_t start = ktime_get();
++    s64 elapsed_ns;
++
++    msleep(REPORT_RATE_WINDOW_MS);
++    frames = READ_ONCE(drv->report_frames) - first;
++    elapsed_ns = ktime_to_ns(ktime_sub(ktime_get(), start));
++    return sysfs_emit(buf, "%llu\n", div64_u64((u64)frames * NSEC_PER_SEC + elapsed_ns / 2, elapsed_ns));
++}
++static DEVICE_ATTR_RO(report_rate);
++
+ /* The request and reply state, used by the update steps and by the link speed request. */
+ static void rsinput_mcu_init_state(struct rsinput_driver *drv)
+ {
+@@ -1696,6 +1724,9 @@ static void rsinput_mcu_init(struct rsinput_driver *drv)
+         dev_warn(&drv->serdev->dev, "mcu_update attribute unavailable: %d\n", error);
+     else
+         dev_info(&drv->serdev->dev, "mcu_update attribute created, no step runs until written\n");
++    error = device_create_file(&drv->serdev->dev, &dev_attr_report_rate);
++    if (error)
++        dev_warn(&drv->serdev->dev, "report_rate attribute unavailable: %d\n", error);
+ }
+ 
+ static void rsinput_rumble_work(struct work_struct *work)
+@@ -2162,8 +2193,10 @@ static void rsinput_remove(struct serdev_device *serdev) {
+     struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
+ 
+     /* Waits for a running update step. */
+-    if (mcu_update)
++    if (mcu_update) {
++        device_remove_file(&serdev->dev, &dev_attr_report_rate);
+         device_remove_file(&serdev->dev, &dev_attr_mcu_update);
++    }
+     rsinput_paddles_stop();
+     cancel_delayed_work_sync(&drv->link_watch);
+     serdev_device_close(serdev);
+-- 
+2.56.1
+

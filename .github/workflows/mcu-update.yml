@@ -1,6 +1,6 @@
 name: Build rsinput with the MCU update path
 
-# Branch-only build: the PR patches of cerroverb/armada plus patches/1325 and 1326 (mcu_update and link_baud, both off by default) against
+# Branch-only build: the PR patches of cerroverb/armada plus patches/1325 to 1327 (mcu_update with report_rate, and link_baud, both off by default) against
 # Armada's newest kernel, with W=1 on the driver. Artifact only, never the release.
 on:
   push:
