@@ -1,4 +1,4 @@
-From 8e7829cf265671b280c48ece02094f3b1995c99d Mon Sep 17 00:00:00 2001
+From 6588d429ea99f0326e9470c190c230e2bb9efeee Mon Sep 17 00:00:00 2001
 From: cerroverb <84094990+cerroverb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 12:00:00 +0000
 Subject: [PATCH] input: rsinput: optional faster link to the MCU
@@ -19,8 +19,8 @@ or a confirmation, it goes back to 115200, waits until the MCU has done the
 same, and does not ask again until the module is reloaded. While the link
 runs faster, 500 ms without a valid frame (an MCU reset or its own
 fallback) bring the host back to 115200 and start the reports again; the
-next power on asks again. Every mcu_update step first asks for 115200, so
-the update path runs on the link it was proven on.
+next power on asks again. Every mcu_update step but mcu_status first asks
+for 115200, so the update path runs on the link it was proven on.
 
 The sequence and the timeouts follow tg_switch_baud_locked in
 thor-gamepad.c of https://github.com/AYNThorOS/android_kernel_ayn_common-modules
@@ -31,11 +31,11 @@ GET_VERSION and set_parameter move into rsinput_start_reports, shared by
 power on and the fallback, and the request state of the update path is
 set up at probe for both users.
 ---
- drivers/input/joystick/rsinput.c | 234 +++++++++++++++++++++++++++++--
- 1 file changed, 221 insertions(+), 13 deletions(-)
+ drivers/input/joystick/rsinput.c | 239 +++++++++++++++++++++++++++++--
+ 1 file changed, 225 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
-index f03b4a626..11628e76a 100644
+index 0b43f7378..4c1e07e59 100644
 --- a/drivers/input/joystick/rsinput.c
 +++ b/drivers/input/joystick/rsinput.c
 @@ -67,6 +67,11 @@ static bool mcu_update;
@@ -50,9 +50,9 @@ index f03b4a626..11628e76a 100644
  #define RSINPUT_CHORD_STEP_MS 80
  #define RSINPUT_CHORD_QUEUE   8
  
-@@ -221,6 +226,31 @@ module_param(axis_righty_antideadzone,int,0660);
- /* Supply off time of power_cycle, long enough for the MCU rail to fall (not measured). */
- #define MCU_POWER_OFF_MS          1000
+@@ -233,6 +238,31 @@ module_param(axis_righty_antideadzone,int,0660);
+ #define MCU_STATUS_TIMEOUT_MS     500
+ #define MCU_STATUS_TEXT_LEN       160
  
 +/*
 + * Link speed request of the modified firmware (odin3-mcu-firmware mod/src/link):
@@ -82,7 +82,7 @@ index f03b4a626..11628e76a 100644
  #define MCU_FW_NAME               "rsinput-mcu-update.bin"
  #define MCU_APP_BASE              0x08002800u
  #define MCU_APP_AREA              (22 * 1024)
-@@ -303,6 +333,15 @@ struct rsinput_driver {
+@@ -317,6 +347,15 @@ struct rsinput_driver {
      /* The release of a dropped press is dropped too. */
      bool chord_dropped;
      struct rsinput_mcu mcu;
@@ -98,7 +98,7 @@ index f03b4a626..11628e76a 100644
  };
  
  static const unsigned int keymap[] = {
-@@ -518,14 +557,13 @@ static int rsinput_power_off(struct rsinput_driver *drv)
+@@ -532,14 +571,13 @@ static int rsinput_power_off(struct rsinput_driver *drv)
      return 0;
  }
  
@@ -118,7 +118,7 @@ index f03b4a626..11628e76a 100644
      uint8_t version_request[] = {DATA_COMMOD_VERSION};
      error = rsinput_send_command(drv, CMD_COMMOD, version_request, sizeof(version_request));
      if (error < 0) {
-@@ -546,6 +584,24 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+@@ -560,6 +598,24 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
      return 0;
  }
  
@@ -143,7 +143,7 @@ index f03b4a626..11628e76a 100644
  static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
      switch (data[FRAME_POS_DATA_1]) {
          case DATA_COMMOD_VERSION:
-@@ -774,12 +830,15 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+@@ -788,12 +844,15 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
          if (avail < frame_length)
              break;
  
@@ -164,7 +164,7 @@ index f03b4a626..11628e76a 100644
  
          consumed += frame_length;
          avail -= frame_length;
-@@ -877,6 +936,138 @@ static int rsinput_mcu_command(struct rsinput_driver *drv, u8 sub_command, u8 wa
+@@ -891,6 +950,138 @@ static int rsinput_mcu_command(struct rsinput_driver *drv, u8 sub_command, u8 wa
      return rsinput_mcu_request(drv, CMD_COMMOD, &sub_command, 1, want, want, timeout_ms);
  }
  
@@ -303,15 +303,32 @@ index f03b4a626..11628e76a 100644
  static const char *rsinput_mcu_side_name(enum rsinput_mcu_side side)
  {
      static const char * const names[] = {
-@@ -1279,6 +1470,7 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+@@ -1323,12 +1514,14 @@ static int rsinput_mcu_status(struct rsinput_driver *drv)
+ static const struct rsinput_mcu_step {
+     const char *word;
+     int (*run)(struct rsinput_driver *drv);
++    /* Runs on the link as it is, without going back to 115200 first. */
++    bool current_rate;
+ } rsinput_mcu_steps[] = {
+     { "probe", rsinput_mcu_probe },
+     { "power_cycle", rsinput_mcu_power_cycle },
+     { "enter_bootloader", rsinput_mcu_enter_bootloader },
+     { "flash", rsinput_mcu_flash },
+-    { "mcu_status", rsinput_mcu_status },
++    { "mcu_status", rsinput_mcu_status, true },
+ };
+ 
+ /* Called with step_lock held. Input reporting stops for the step and resumes after it. */
+@@ -1344,6 +1537,8 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
      dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
      WRITE_ONCE(mcu->owns_link, true);
      rsinput_release_inputs(drv);
-+    rsinput_link_default(drv);
++    if (!step->current_rate)
++        rsinput_link_default(drv);
  
      error = step->run(drv);
  
-@@ -1338,15 +1530,21 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
+@@ -1403,16 +1598,22 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
  }
  static DEVICE_ATTR_ADMIN_RW(mcu_update);
  
@@ -326,6 +343,7 @@ index f03b4a626..11628e76a 100644
      spin_lock_init(&mcu->rx_lock);
      init_completion(&mcu->reply_done);
      mcu->step = "none";
+     strscpy(mcu->status, "none");
 +}
 +
 +static void rsinput_mcu_init(struct rsinput_driver *drv)
@@ -335,7 +353,7 @@ index f03b4a626..11628e76a 100644
      error = device_create_file(&drv->serdev->dev, &dev_attr_mcu_update);
      if (error)
          dev_warn(&drv->serdev->dev, "mcu_update attribute unavailable: %d\n", error);
-@@ -1577,6 +1775,13 @@ static int rsinput_probe(struct serdev_device *serdev) {
+@@ -1643,6 +1844,13 @@ static int rsinput_probe(struct serdev_device *serdev) {
      spin_lock_init(&drv->report_lock);
      INIT_DELAYED_WORK(&drv->chord_work, rsinput_chord_work);
      drv->chord_last_due = jiffies;
@@ -349,7 +367,7 @@ index f03b4a626..11628e76a 100644
  
      drv->invert_x = device_property_present(&serdev->dev, "invert-x");
      drv->invert_y = device_property_present(&serdev->dev, "invert-y");
-@@ -1781,6 +1986,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
+@@ -1847,6 +2055,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
  
      error = rsinput_init_commands(drv);
      if (error < 0) {
@@ -357,7 +375,7 @@ index f03b4a626..11628e76a 100644
          serdev_device_close(serdev);
          /* A BTN_BACK change during init can have queued the chord. */
          cancel_delayed_work_sync(&drv->chord_work);
-@@ -1813,6 +2019,7 @@ static void rsinput_remove(struct serdev_device *serdev) {
+@@ -1879,6 +2088,7 @@ static void rsinput_remove(struct serdev_device *serdev) {
      if (mcu_update)
          device_remove_file(&serdev->dev, &dev_attr_mcu_update);
      rsinput_paddles_stop();
@@ -365,7 +383,7 @@ index f03b4a626..11628e76a 100644
      serdev_device_close(serdev);
      cancel_delayed_work_sync(&drv->chord_work);
      input_unregister_device(drv->input);
-@@ -1844,6 +2051,7 @@ static int rsinput_suspend(struct device *dev)
+@@ -1910,6 +2120,7 @@ static int rsinput_suspend(struct device *dev)
      /* a pending rumble start must not fire into or after haptics suspend */
      if (drv->rumble_work.func)
          cancel_work_sync(&drv->rumble_work);
