@@ -1,4 +1,4 @@
-From 9f4584aceab9baf88c0de6c940da060cabb555b1 Mon Sep 17 00:00:00 2001
+From 244082bb411f0bcbb2402dc197d03374fef75824 Mon Sep 17 00:00:00 2001
 From: cerroverb <84094990+cerroverb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 12:00:00 +0000
 Subject: [PATCH] input: rsinput: optional update path for the stock MCU
@@ -15,16 +15,21 @@ Add mcu_update, off by default. Without it nothing changes. With it the
 driver creates a root-only mcu_update attribute, and nothing runs until a
 word is written to it.
 
-- probe sends GET_VERSION for 2 s and tells the application from the
+- probe sends GET_VERSION for 2 s, one at a time (each waits up to
+  500 ms for its answer), and tells the application from the
   bootloader ("B..."). When the application answers, it sends
   set_parameter as at probe and counts the reports of 1 s.
 - power_cycle closes the port, turns the enable line and the supply off
   for 1 s, powers the MCU as at probe and runs probe at once.
 - enter_bootloader sends 0xE9 once, only while the application answers.
 - flash loads rsinput-mcu-update.bin through request_firmware, checks its
-  size, initial SP and reset vector, then sends 0xE9, 0xEB with size and
+  size, initial SP and reset vector, then sends 0xE9, waits until 2 s
+  after the last power cycle or 0xE9 entry and until the line has been
+  quiet for 300 ms, drops what arrived, then sends 0xEB with size and
   CRC-16/XMODEM, 256-byte data frames, 0xED, waits for 0xEE, sends a NOP
-  and runs probe. Only while the bootloader answers.
+  and runs probe. Only while the bootloader answers. During a step a
+  frame with a bad checksum makes the parser resync on the next header
+  instead of skipping the frame length.
 - mcu_status sends sub-command 0xF0 at the current link rate and waits
   500 ms for the reply of a modified firmware (boot count, failed boots,
   record present, reset flags, fault PC and LR), which it logs and keeps.
@@ -51,8 +56,8 @@ helpers shared with probe, suspend and the update steps, and the button
 change mask is taken from drv->buttons, so a release by a step is seen.
 ---
  drivers/input/joystick/Kconfig   |   3 +
- drivers/input/joystick/rsinput.c | 857 +++++++++++++++++++++++++++++--
- 2 files changed, 829 insertions(+), 31 deletions(-)
+ drivers/input/joystick/rsinput.c | 934 ++++++++++++++++++++++++++++++-
+ 2 files changed, 906 insertions(+), 31 deletions(-)
 
 diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
 index dd86e3f63..ca8d4a9bb 100644
@@ -69,7 +74,7 @@ index dd86e3f63..ca8d4a9bb 100644
  config JOYSTICK_FSIA6B
  	tristate "FlySky FS-iA6B RC Receiver"
 diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
-index 8ee80988d..0b43f7378 100644
+index 8ee80988d..8e09d1652 100644
 --- a/drivers/input/joystick/rsinput.c
 +++ b/drivers/input/joystick/rsinput.c
 @@ -6,18 +6,26 @@
@@ -111,7 +116,7 @@ index 8ee80988d..0b43f7378 100644
  #define RSINPUT_CHORD_STEP_MS 80
  #define RSINPUT_CHORD_QUEUE   8
  
-@@ -173,6 +186,100 @@ module_param(axis_righty_antideadzone,int,0660);
+@@ -173,6 +186,118 @@ module_param(axis_righty_antideadzone,int,0660);
  
  #define MCU_VERSION_MAX_LEN       64
  
@@ -144,6 +149,17 @@ index 8ee80988d..0b43f7378 100644
 +#define MCU_NOP_TIMEOUT_MS        1000
 +#define MCU_DETECT_WINDOW_MS      2000
 +#define MCU_VERSION_TIMEOUT_MS    100
++/*
++ * Wait for each GET_VERSION of the detection before the next: the resident
++ * bootloader answers late, and replies to requests sent every 100 ms were
++ * still coming in after the file info (Odin 3 Ultra, 2026-12-20).
++ */
++#define MCU_DETECT_REPLY_TIMEOUT_MS 500
++/* The file info goes out once the line was quiet this long; what came before is dropped. */
++#define MCU_QUIET_MS              300
++#define MCU_QUIET_MAX_MS          3000
++/* After a power cycle or an entry by 0xE9 the bootloader takes about 2 s before it accepts a transfer. */
++#define MCU_SETTLE_MS             2000
 +/* For the report check. The stock image sends about 344 reports a second at frame_rate 0. */
 +#define MCU_REPORT_WINDOW_MS      1000
 +#define MCU_MIN_REPORTS           10
@@ -188,6 +204,13 @@ index 8ee80988d..0b43f7378 100644
 +    char version[MCU_VERSION_MAX_LEN];
 +    /* Cleared when a file info is sent, set by power_cycle (a fresh bootloader session). */
 +    bool power_cycled_since_transfer;
++    /* jiffies of the last power on or entry by 0xE9, while the next transfer has to wait MCU_SETTLE_MS for it. */
++    bool settling;
++    unsigned long settle_start;
++    /* jiffies of the last byte received while a step owns the link. */
++    unsigned long last_rx;
++    /* Set by the step, cleared by rsinput_rx: drop the bytes buffered so far. */
++    bool drop_rx;
 +    bool vdd_still_on;
 +    unsigned int reports;
 +    size_t sent;
@@ -212,7 +235,7 @@ index 8ee80988d..0b43f7378 100644
  struct rsinput_driver {
      struct serdev_device *serdev;
      struct input_dev *input;
-@@ -209,6 +316,7 @@ struct rsinput_driver {
+@@ -209,6 +334,7 @@ struct rsinput_driver {
      unsigned long chord_last_due;
      /* The release of a dropped press is dropped too. */
      bool chord_dropped;
@@ -220,7 +243,7 @@ index 8ee80988d..0b43f7378 100644
  };
  
  static const unsigned int keymap[] = {
-@@ -330,8 +438,9 @@ static uint8_t compute_checksum(const uint8_t *data, size_t len) {
+@@ -330,8 +456,9 @@ static uint8_t compute_checksum(const uint8_t *data, size_t len) {
      return checksum;
  }
  
@@ -232,7 +255,7 @@ index 8ee80988d..0b43f7378 100644
      uint8_t checksum = 0;
      size_t frame_len = 0;
  
-@@ -356,10 +465,27 @@ static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const u
+@@ -356,10 +483,27 @@ static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const u
      checksum = compute_checksum(frame, frame_len + 1);
      frame[frame_len++] = checksum;
  
@@ -261,7 +284,7 @@ index 8ee80988d..0b43f7378 100644
      int error;
  
      if (drv->boot_gpio)
-@@ -384,6 +510,34 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+@@ -384,6 +528,34 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
          msleep(20);
          gpiod_set_value_cansleep(drv->reset_gpio, 1);
      }
@@ -296,7 +319,7 @@ index 8ee80988d..0b43f7378 100644
  
      msleep(100);
      uint8_t version_request[] = {DATA_COMMOD_VERSION};
-@@ -394,13 +548,9 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+@@ -394,13 +566,9 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
      }
  
      msleep(100);
@@ -313,7 +336,7 @@ index 8ee80988d..0b43f7378 100644
      error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
      if (error < 0) {
          dev_err(&drv->serdev->dev, "Failed to set MCU parameters: %d\n", error);
-@@ -437,7 +587,6 @@ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, s
+@@ -437,7 +605,6 @@ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, s
  
  static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
      if (payload_length >= 6) {
@@ -321,7 +344,7 @@ index 8ee80988d..0b43f7378 100644
      unsigned long keys = data[FRAME_POS_DATA_1] | (data[FRAME_POS_DATA_2] << 8);
      unsigned long current_states = keys, changes;
      unsigned long flags;
-@@ -467,9 +616,9 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
+@@ -467,9 +634,9 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
          update_params = 0;
      }
  
@@ -333,7 +356,7 @@ index 8ee80988d..0b43f7378 100644
      drv->buttons = current_states;
      for_each_set_bit(i, &changes, ARRAY_SIZE(keymap)) {
          if (qam_chord && keymap[i] == BTN_BACK)
-@@ -518,7 +667,6 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
+@@ -518,7 +685,6 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
  
      input_sync(drv->input);
      spin_unlock_irqrestore(&drv->report_lock, flags);
@@ -341,7 +364,7 @@ index 8ee80988d..0b43f7378 100644
  
      } else {
          dev_warn(&drv->serdev->dev, "Invalid CMD_STATUS response length\n");
-@@ -563,6 +711,34 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
+@@ -563,6 +729,34 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
      }
  }
  
@@ -376,7 +399,7 @@ index 8ee80988d..0b43f7378 100644
  /*
   * serdev makes no framing guarantee: a callback may contain part of a
   * frame or multiple frames.
-@@ -570,6 +746,7 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
+@@ -570,14 +764,25 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
  static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t count) {
      struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
      size_t consumed = 0, avail;
@@ -384,40 +407,58 @@ index 8ee80988d..0b43f7378 100644
  
      if (!drv || !data || count == 0) {
          dev_warn_ratelimited(&serdev->dev, "Invalid RX data\n");
-@@ -578,6 +755,9 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+         return count;
+     }
  
++    to_mcu = READ_ONCE(drv->mcu.owns_link);
++    if (to_mcu) {
++        WRITE_ONCE(drv->mcu.last_rx, jiffies);
++        if (READ_ONCE(drv->mcu.drop_rx)) {
++            drv->rx_len = 0;
++            WRITE_ONCE(drv->mcu.drop_rx, false);
++        }
++    }
      /* Leave excess bytes with serdev to retry after this buffer is drained. */
      count = min(count, sizeof(drv->rx_buf) - drv->rx_len);
-+    to_mcu = READ_ONCE(drv->mcu.owns_link);
 +    if (to_mcu)
 +        rsinput_mcu_log(drv, "rx", data, count);
  
      memcpy(drv->rx_buf + drv->rx_len, data, count);
      drv->rx_len += count;
-@@ -608,10 +788,12 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+@@ -608,10 +813,22 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
          if (avail < frame_length)
              break;
  
 -        if (compute_checksum(frame, frame_length) == frame[frame_length - 1])
 -            rsinput_process_data(drv, frame, frame_length);
 -        else
-+        if (compute_checksum(frame, frame_length) != frame[frame_length - 1])
++        if (compute_checksum(frame, frame_length) != frame[frame_length - 1]) {
              dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
-+        else if (to_mcu)
++            /*
++             * During a step the next frame may start inside this one
++             * (a reply cut by another): resync on the next header, as
++             * tg_parse_one does.
++             */
++            if (to_mcu) {
++                consumed++;
++                avail--;
++                continue;
++            }
++        } else if (to_mcu)
 +            rsinput_mcu_frame(drv, frame, payload_length);
 +        else
 +            rsinput_process_data(drv, frame, frame_length);
  
          consumed += frame_length;
          avail -= frame_length;
-@@ -627,8 +809,617 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+@@ -627,8 +844,659 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
  
  static const struct serdev_device_ops rsinput_rx_ops = {
      .receive_buf = rsinput_rx,
 +    /* serdev_device_write() of the update steps waits for this. */
 +    .write_wakeup = serdev_device_write_wakeup,
-+};
-+
+ };
+ 
 +/* Releases every key and centres every axis before an update step takes the link. */
 +static void rsinput_release_inputs(struct rsinput_driver *drv)
 +{
@@ -527,7 +568,7 @@ index 8ee80988d..0b43f7378 100644
 +        if (READ_ONCE(mcu->abort))
 +            return -ECANCELED;
 +        error = rsinput_mcu_command(drv, DATA_COMMOD_VERSION, DATA_COMMOD_VERSION,
-+                                    MCU_VERSION_TIMEOUT_MS);
++                                    MCU_DETECT_REPLY_TIMEOUT_MS);
 +        if (error == -ETIMEDOUT || (!error && mcu->reply_len < 2))
 +            continue;
 +        if (error)
@@ -624,6 +665,13 @@ index 8ee80988d..0b43f7378 100644
 +    return 0;
 +}
 +
++/* The next transfer waits until MCU_SETTLE_MS after now. */
++static void rsinput_mcu_settle_from_now(struct rsinput_mcu *mcu)
++{
++    mcu->settling = true;
++    mcu->settle_start = jiffies;
++}
++
 +/*
 + * Cuts the MCU supply and the enable line for MCU_POWER_OFF_MS, then powers
 + * it as at probe and probes it at once. The port is closed while the supply
@@ -661,6 +709,7 @@ index 8ee80988d..0b43f7378 100644
 +        return off_error;
 +
 +    mcu->power_cycled_since_transfer = true;
++    rsinput_mcu_settle_from_now(mcu);
 +    dev_info(dev, "mcu power cycled (%d ms off)\n", MCU_POWER_OFF_MS);
 +    return rsinput_mcu_probe(drv);
 +}
@@ -688,6 +737,7 @@ index 8ee80988d..0b43f7378 100644
 +             mcu->version);
 +    /* Sent once, as the stock driver does, because a repeat would reach the bootloader. */
 +    error = rsinput_mcu_command(drv, MCU_UPGRADE_START, MCU_UPGRADE_READY, MCU_READY_TIMEOUT_MS);
++    rsinput_mcu_settle_from_now(mcu);
 +    if (!error) {
 +        mcu->side = MCU_SIDE_BOOTLOADER;
 +        dev_info(dev, "mcu bootloader ready (0xEA)\n");
@@ -757,6 +807,37 @@ index 8ee80988d..0b43f7378 100644
 +             MCU_FW_NAME, size, mcu->image_crc, SHA256_DIGEST_SIZE, mcu->image_sha256,
 +             mcu->image_version);
 +    return 0;
++}
++
++/*
++ * Before the file info: the bootloader's settle time after a power cycle or
++ * 0xE9, then MCU_QUIET_MS without a byte (late GET_VERSION replies, its
++ * unprompted 0xEA every second), then the buffered bytes are dropped, so the
++ * reply to the file info cannot be cut by an older frame.
++ */
++static void rsinput_mcu_wait_for_bootloader(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    unsigned long now = jiffies, settled = mcu->settle_start + msecs_to_jiffies(MCU_SETTLE_MS);
++    unsigned long deadline;
++
++    if (mcu->settling && time_before(now, settled)) {
++        dev_info(dev, "mcu waiting %u ms for the bootloader to settle\n", jiffies_to_msecs(settled - now));
++        msleep(jiffies_to_msecs(settled - now));
++    }
++    mcu->settling = false;
++
++    deadline = jiffies + msecs_to_jiffies(MCU_QUIET_MAX_MS);
++    while (time_before(jiffies, READ_ONCE(mcu->last_rx) + msecs_to_jiffies(MCU_QUIET_MS))) {
++        if (time_after(jiffies, deadline)) {
++            dev_warn(dev, "mcu line not quiet for %d ms within %d ms, sending the file info anyway\n",
++                     MCU_QUIET_MS, MCU_QUIET_MAX_MS);
++            break;
++        }
++        msleep(20);
++    }
++    WRITE_ONCE(mcu->drop_rx, true);
 +}
 +
 +/*
@@ -834,6 +915,7 @@ index 8ee80988d..0b43f7378 100644
 +    if (error)
 +        dev_info(dev, "mcu bootloader sent no 0xEA after a power cycle: continuing\n");
 +
++    rsinput_mcu_wait_for_bootloader(drv);
 +    dev_info(dev, "mcu bootloader ready, sending %zu bytes in %zu frames\n",
 +             size, DIV_ROUND_UP(size, MCU_CHUNK));
 +    error = rsinput_mcu_transfer(drv, image, size);
@@ -882,8 +964,8 @@ index 8ee80988d..0b43f7378 100644
 +} rsinput_mcu_reset_flags[] = {
 +    { BIT(23), "v12" }, { BIT(25), "obl" }, { BIT(26), "pin" }, { BIT(27), "por" },
 +    { BIT(28), "sw" }, { BIT(29), "fwdgt" }, { BIT(30), "wwdgt" }, { BIT(31), "lp" },
- };
- 
++};
++
 +static int rsinput_mcu_status(struct rsinput_driver *drv)
 +{
 +    struct rsinput_mcu *mcu = &drv->mcu;
@@ -947,6 +1029,7 @@ index 8ee80988d..0b43f7378 100644
 +    mcu->result = -EINPROGRESS;
 +    WRITE_ONCE(mcu->abort, false);
 +    dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
++    WRITE_ONCE(mcu->last_rx, jiffies);
 +    WRITE_ONCE(mcu->owns_link, true);
 +    rsinput_release_inputs(drv);
 +
@@ -1028,7 +1111,7 @@ index 8ee80988d..0b43f7378 100644
  static void rsinput_rumble_work(struct work_struct *work)
  {
      struct rsinput_driver *drv =
-@@ -1075,12 +1866,18 @@ static int rsinput_probe(struct serdev_device *serdev) {
+@@ -1075,12 +1943,18 @@ static int rsinput_probe(struct serdev_device *serdev) {
              dev_warn(&serdev->dev, "paddle forwarding unavailable: %d\n", error);
      }
  
@@ -1047,7 +1130,7 @@ index 8ee80988d..0b43f7378 100644
      rsinput_paddles_stop();
      serdev_device_close(serdev);
      cancel_delayed_work_sync(&drv->chord_work);
-@@ -1103,6 +1900,13 @@ static int rsinput_suspend(struct device *dev)
+@@ -1103,6 +1977,13 @@ static int rsinput_suspend(struct device *dev)
      struct rsinput_driver *drv = dev_get_drvdata(dev);
      int error;
  
@@ -1061,7 +1144,7 @@ index 8ee80988d..0b43f7378 100644
      /* a pending rumble start must not fire into or after haptics suspend */
      if (drv->rumble_work.func)
          cancel_work_sync(&drv->rumble_work);
-@@ -1112,20 +1916,11 @@ static int rsinput_suspend(struct device *dev)
+@@ -1112,20 +1993,11 @@ static int rsinput_suspend(struct device *dev)
       * UART IRQ can be disabled as spurious. rsinput_resume() powers the
       * MCU back on through rsinput_init_commands().
       */
