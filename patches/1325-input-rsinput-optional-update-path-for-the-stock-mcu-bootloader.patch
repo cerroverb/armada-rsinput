@@ -1,0 +1,1021 @@
+From 774076610ff7b294bd6df9a3af287ff1e4536e75 Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0000
+Subject: [PATCH] input: rsinput: optional update path for the stock MCU
+ bootloader
+
+The AYN controller MCU (GD32E230) has a stock bootloader that the
+application enters on sub-command 0xE9, which erases its info page (the
+valid marker) and resets. The only update flow known for it is AYN's
+updater, and the only recovery for a bad image is that same bootloader,
+so whether it still answers after a power cycle must be shown on the
+device before anything else is written.
+
+Add mcu_update, off by default. Without it nothing changes. With it the
+driver creates a root-only mcu_update attribute, and nothing runs until a
+word is written to it.
+
+- probe sends GET_VERSION for 2 s and tells the application from the
+  bootloader ("B..."). When the application answers, it sends
+  set_parameter as at probe and counts the reports of 1 s.
+- power_cycle closes the port, turns the enable line and the supply off
+  for 1 s, powers the MCU as at probe and runs probe at once.
+- enter_bootloader sends 0xE9 once, only while the application answers.
+- flash loads rsinput-mcu-update.bin through request_firmware, checks its
+  size, initial SP and reset vector, then sends 0xE9, 0xEB with size and
+  CRC-16/XMODEM, 256-byte data frames, 0xED, waits for 0xEE, sends a NOP
+  and runs probe. Only while the bootloader answers.
+- abort stops a running step between frames.
+- status writes the last step and result to the log. Reading the
+  attribute shows them too.
+
+A step stops input reporting, releases every key and axis, takes the
+frames for itself and gives the link back when it ends. A running step
+refuses system sleep. Every byte is logged with dev_dbg, each step with
+dev_info.
+
+The bootloader codes, the request and wait of each frame, the detection
+by GET_VERSION, the update flow, the image checks and every timeout are
+ported from thor-gamepad.c in
+https://github.com/AYNThorOS/android_kernel_ayn_common-modules (commit
+8bb8fe8, GPL-2.0-only). The file info CRC follows the stock updater as
+decoded in portare-ch/portareos#447.
+
+The power on and off sequences and the set_parameter payload move into
+helpers shared with probe, suspend and the update steps, and the button
+change mask is taken from drv->buttons, so a release by a step is seen.
+---
+ drivers/input/joystick/Kconfig   |   3 +
+ drivers/input/joystick/rsinput.c | 791 +++++++++++++++++++++++++++++--
+ 2 files changed, 763 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index dd86e3f63..ca8d4a9bb 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -399,6 +399,9 @@ config JOYSTICK_QWIIC
+ config JOYSTICK_RSINPUT
+ 	tristate "UART Based gamepad driver that found in AYN and Retroid Pocket products"
+ 	depends on SERIAL_DEV_BUS
++	select CRC_ITU_T
++	select CRYPTO_LIB_SHA256
++	select FW_LOADER
+ 
+ config JOYSTICK_FSIA6B
+ 	tristate "FlySky FS-iA6B RC Receiver"
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 8ee80988d..f03b4a626 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -6,18 +6,26 @@
+  *
+  */
+ 
++#include <crypto/sha2.h>
++#include <linux/completion.h>
++#include <linux/crc-itu-t.h>
++#include <linux/ctype.h>
++#include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/firmware.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/init.h>
+ #include <linux/input.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/minmax.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/serdev.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/qcom_hv_haptics.h>
++#include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <uapi/linux/sched/types.h>
+ 
+@@ -54,6 +62,11 @@ static bool qam_chord;
+ module_param(qam_chord, bool, 0444);
+ MODULE_PARM_DESC(qam_chord, "Send Steam's Quick Access chord (Guide, then A) for BTN_BACK");
+ 
++/* Off by default. Without it the driver has no update path and behaves as before. */
++static bool mcu_update;
++module_param(mcu_update, bool, 0444);
++MODULE_PARM_DESC(mcu_update, "Create the root-only mcu_update attribute for the stock MCU bootloader");
++
+ #define RSINPUT_CHORD_STEP_MS 80
+ #define RSINPUT_CHORD_QUEUE   8
+ 
+@@ -173,6 +186,86 @@ module_param(axis_righty_antideadzone,int,0660);
+ 
+ #define MCU_VERSION_MAX_LEN       64
+ 
++/*
++ * MCU update path for the stock AYN bootloader, run only from the mcu_update
++ * attribute. The bootloader codes, the request and wait of each frame, the
++ * detection by GET_VERSION, the update flow, the image checks and every
++ * timeout are ported from thor-gamepad.c (tg_legacy, tg_handle_legacy,
++ * tg_detect_locked, tg_flash_locked, tg_check_image) in
++ * https://github.com/AYNThorOS/android_kernel_ayn_common-modules at commit
++ * 8bb8fe8 (GPL-2.0-only). The file info carries the image CRC-16/XMODEM as
++ * the stock updater sends it (portare-ch/portareos#447).
++ */
++#define MCU_TYPE_DATA             0x03
++#define MCU_NOP                   0x01
++#define MCU_UPGRADE_START         0xE9
++#define MCU_UPGRADE_READY         0xEA
++#define MCU_UPGRADE_PARAM         0xEB
++#define MCU_UPGRADE_ACK           0xEC
++#define MCU_UPGRADE_LAST          0xED
++#define MCU_UPGRADE_DONE          0xEE
++#define MCU_CHUNK                 256
++#define MCU_REPORT_PAYLOAD        14
++
++#define MCU_WRITE_TIMEOUT_MS      200
++#define MCU_READY_TIMEOUT_MS      3000
++#define MCU_PARAM_TIMEOUT_MS      2000
++#define MCU_CHUNK_TIMEOUT_MS      2000
++#define MCU_DONE_TIMEOUT_MS       3000
++#define MCU_NOP_TIMEOUT_MS        1000
++#define MCU_DETECT_WINDOW_MS      2000
++#define MCU_VERSION_TIMEOUT_MS    100
++/* For the report check. The stock image sends about 344 reports a second at frame_rate 0. */
++#define MCU_REPORT_WINDOW_MS      1000
++#define MCU_MIN_REPORTS           10
++/* Supply off time of power_cycle, long enough for the MCU rail to fall (not measured). */
++#define MCU_POWER_OFF_MS          1000
++
++#define MCU_FW_NAME               "rsinput-mcu-update.bin"
++#define MCU_APP_BASE              0x08002800u
++#define MCU_APP_AREA              (22 * 1024)
++#define MCU_SRAM_BASE             0x20000000u
++#define MCU_SRAM_MIN              (6 * 1024)
++#define MCU_VECTOR_BYTES          (51 * 4)
++
++enum rsinput_mcu_side {
++    MCU_SIDE_UNKNOWN,
++    MCU_SIDE_APP,
++    MCU_SIDE_BOOTLOADER,
++    MCU_SIDE_SILENT,
++};
++
++struct rsinput_mcu {
++    /* One update step at a time, held for the whole step. */
++    struct mutex step_lock;
++    /* Set while a step runs. Frames then go to the step instead of the input device. */
++    bool owns_link;
++    bool abort;
++    const char *step;
++    int result;
++    enum rsinput_mcu_side side;
++    char version[MCU_VERSION_MAX_LEN];
++    /* Cleared when a file info is sent, set by power_cycle (a fresh bootloader session). */
++    bool power_cycled_since_transfer;
++    bool vdd_still_on;
++    unsigned int reports;
++    size_t sent;
++    size_t image_size;
++    u16 image_crc;
++    u8 image_sha256[SHA256_DIGEST_SIZE];
++    /* What follows "V%02d" in the last flashed image, to compare GET_VERSION with. */
++    char image_version[MCU_VERSION_MAX_LEN];
++
++    /* The reply a step waits for. rx_lock protects these and the report count. */
++    spinlock_t rx_lock;
++    bool want_active;
++    u8 want[2];
++    u8 reply[MCU_VERSION_MAX_LEN];
++    size_t reply_len;
++    unsigned int rx_reports;
++    struct completion reply_done;
++};
++
+ struct rsinput_driver {
+     struct serdev_device *serdev;
+     struct input_dev *input;
+@@ -209,6 +302,7 @@ struct rsinput_driver {
+     unsigned long chord_last_due;
+     /* The release of a dropped press is dropped too. */
+     bool chord_dropped;
++    struct rsinput_mcu mcu;
+ };
+ 
+ static const unsigned int keymap[] = {
+@@ -330,8 +424,9 @@ static uint8_t compute_checksum(const uint8_t *data, size_t len) {
+     return checksum;
+ }
+ 
+-static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const uint8_t *data, size_t len) {
+-    uint8_t frame[256];
++/* frame must hold MCU_PKT_SIZE_MIN + len bytes. Returns the frame length. */
++static size_t rsinput_encode_frame(struct rsinput_driver *drv, uint8_t *frame, uint8_t cmd,
++                                   const uint8_t *data, size_t len) {
+     uint8_t checksum = 0;
+     size_t frame_len = 0;
+ 
+@@ -356,10 +451,27 @@ static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const u
+     checksum = compute_checksum(frame, frame_len + 1);
+     frame[frame_len++] = checksum;
+ 
++    return frame_len;
++}
++
++static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const uint8_t *data, size_t len) {
++    uint8_t frame[256];
++    size_t frame_len = rsinput_encode_frame(drv, frame, cmd, data, len);
++
+     return serdev_device_write_buf(drv->serdev, frame, frame_len);
+ }
+ 
+-static int rsinput_init_commands(struct rsinput_driver *drv) {
++/* set_parameter with debounce 6 and frame_rate report_period, big endian. */
++static void rsinput_param_payload(const struct rsinput_driver *drv, uint8_t params[10])
++{
++    params[0] = DATA_COMMOD_SET_PAR;
++    params[1] = 0x01;
++    put_unaligned_be32(6, &params[2]);
++    put_unaligned_be32(drv->report_period, &params[6]);
++}
++
++static int rsinput_power_on(struct rsinput_driver *drv)
++{
+     int error;
+ 
+     if (drv->boot_gpio)
+@@ -384,6 +496,34 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+         msleep(20);
+         gpiod_set_value_cansleep(drv->reset_gpio, 1);
+     }
++    return 0;
++}
++
++static int rsinput_power_off(struct rsinput_driver *drv)
++{
++    int error;
++
++    if (drv->enable_gpio)
++        gpiod_set_value_cansleep(drv->enable_gpio, 0);
++
++    if (drv->reset_gpio)
++        gpiod_set_value_cansleep(drv->reset_gpio, 0);
++
++    if (!drv->vdd_off) {
++        error = regulator_disable(drv->vdd);
++        if (error)
++            return error;
++        drv->vdd_off = true;
++    }
++    return 0;
++}
++
++static int rsinput_init_commands(struct rsinput_driver *drv) {
++    int error;
++
++    error = rsinput_power_on(drv);
++    if (error)
++        return error;
+ 
+     msleep(100);
+     uint8_t version_request[] = {DATA_COMMOD_VERSION};
+@@ -394,13 +534,9 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+     }
+ 
+     msleep(100);
+-    uint8_t mcu_params[] = {
+-        DATA_COMMOD_SET_PAR,
+-        0x01,
+-        0x00, 0x00, 0x00, 0x06,
+-        drv->report_period >> 24, (drv->report_period >> 16) & 0xff,
+-        (drv->report_period >> 8) & 0xff, drv->report_period & 0xff
+-    };
++    uint8_t mcu_params[10];
++
++    rsinput_param_payload(drv, mcu_params);
+     error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
+     if (error < 0) {
+         dev_err(&drv->serdev->dev, "Failed to set MCU parameters: %d\n", error);
+@@ -437,7 +573,6 @@ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, s
+ 
+ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
+     if (payload_length >= 6) {
+-    static unsigned long prev_states;
+     unsigned long keys = data[FRAME_POS_DATA_1] | (data[FRAME_POS_DATA_2] << 8);
+     unsigned long current_states = keys, changes;
+     unsigned long flags;
+@@ -467,9 +602,9 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
+         update_params = 0;
+     }
+ 
+-    bitmap_xor(&changes, &current_states, &prev_states, ARRAY_SIZE(keymap));
+-
+     spin_lock_irqsave(&drv->report_lock, flags);
++    /* Compared with drv->buttons so a release by rsinput_release_inputs() is seen. */
++    bitmap_xor(&changes, &current_states, &drv->buttons, ARRAY_SIZE(keymap));
+     drv->buttons = current_states;
+     for_each_set_bit(i, &changes, ARRAY_SIZE(keymap)) {
+         if (qam_chord && keymap[i] == BTN_BACK)
+@@ -518,7 +653,6 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
+ 
+     input_sync(drv->input);
+     spin_unlock_irqrestore(&drv->report_lock, flags);
+-    prev_states = keys;
+ 
+     } else {
+         dev_warn(&drv->serdev->dev, "Invalid CMD_STATUS response length\n");
+@@ -563,6 +697,34 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
+     }
+ }
+ 
++static void rsinput_mcu_log(struct rsinput_driver *drv, const char *direction,
++                            const u8 *bytes, size_t len)
++{
++    for (size_t i = 0; i < len; i += 64)
++        dev_dbg(&drv->serdev->dev, "mcu %s %*ph\n", direction,
++                (int)min_t(size_t, len - i, 64), bytes + i);
++}
++
++/* A frame received while an update step owns the link (tg_handle_legacy). */
++static void rsinput_mcu_frame(struct rsinput_driver *drv, const u8 *frame, size_t payload_length)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    const u8 *payload = &frame[FRAME_POS_DATA_1];
++    u8 type = frame[FRAME_POS_CMD];
++
++    spin_lock(&mcu->rx_lock);
++    if (type == CMD_STATUS && payload_length == MCU_REPORT_PAYLOAD) {
++        mcu->rx_reports++;
++    } else if (type == CMD_COMMOD && payload_length && mcu->want_active &&
++               (payload[0] == mcu->want[0] || payload[0] == mcu->want[1])) {
++        mcu->reply_len = min(payload_length, sizeof(mcu->reply));
++        memcpy(mcu->reply, payload, mcu->reply_len);
++        mcu->want_active = false;
++        complete(&mcu->reply_done);
++    }
++    spin_unlock(&mcu->rx_lock);
++}
++
+ /*
+  * serdev makes no framing guarantee: a callback may contain part of a
+  * frame or multiple frames.
+@@ -570,6 +732,7 @@ static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data
+ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t count) {
+     struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
+     size_t consumed = 0, avail;
++    bool to_mcu;
+ 
+     if (!drv || !data || count == 0) {
+         dev_warn_ratelimited(&serdev->dev, "Invalid RX data\n");
+@@ -578,6 +741,9 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+ 
+     /* Leave excess bytes with serdev to retry after this buffer is drained. */
+     count = min(count, sizeof(drv->rx_buf) - drv->rx_len);
++    to_mcu = READ_ONCE(drv->mcu.owns_link);
++    if (to_mcu)
++        rsinput_mcu_log(drv, "rx", data, count);
+ 
+     memcpy(drv->rx_buf + drv->rx_len, data, count);
+     drv->rx_len += count;
+@@ -608,10 +774,12 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+         if (avail < frame_length)
+             break;
+ 
+-        if (compute_checksum(frame, frame_length) == frame[frame_length - 1])
+-            rsinput_process_data(drv, frame, frame_length);
+-        else
++        if (compute_checksum(frame, frame_length) != frame[frame_length - 1])
+             dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
++        else if (to_mcu)
++            rsinput_mcu_frame(drv, frame, payload_length);
++        else
++            rsinput_process_data(drv, frame, frame_length);
+ 
+         consumed += frame_length;
+         avail -= frame_length;
+@@ -627,8 +795,565 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+ 
+ static const struct serdev_device_ops rsinput_rx_ops = {
+     .receive_buf = rsinput_rx,
++    /* serdev_device_write() of the update steps waits for this. */
++    .write_wakeup = serdev_device_write_wakeup,
++};
++
++/* Releases every key and centres every axis before an update step takes the link. */
++static void rsinput_release_inputs(struct rsinput_driver *drv)
++{
++    unsigned long flags, held;
++
++    spin_lock_irqsave(&drv->report_lock, flags);
++    held = drv->buttons;
++    drv->buttons = 0;
++    for (unsigned int i = 0; i < ARRAY_SIZE(keymap); i++) {
++        if (qam_chord && keymap[i] == BTN_BACK) {
++            if (held & BIT(i))
++                rsinput_chord_queue(drv, false);
++        } else {
++            rsinput_report_code(drv, rsinput_keycode(i));
++        }
++    }
++    drv->trigger_held[0] = drv->trigger_held[1] = false;
++    if (drv->digital_triggers) {
++        rsinput_report_code(drv, BTN_TL2);
++        rsinput_report_code(drv, BTN_TR2);
++    } else {
++        input_report_abs(drv->input, ABS_Z, 0);
++        input_report_abs(drv->input, ABS_RZ, 0);
++    }
++    input_report_abs(drv->input, ABS_X, 0);
++    input_report_abs(drv->input, ABS_Y, 0);
++    input_report_abs(drv->input, ABS_RX, 0);
++    input_report_abs(drv->input, ABS_RY, 0);
++    input_sync(drv->input);
++    spin_unlock_irqrestore(&drv->report_lock, flags);
++}
++
++/*
++ * Sends one frame and waits for a CMD_COMMOD reply whose first byte is want0
++ * or want1 (tg_legacy). The reply is left in mcu->reply.
++ */
++static int rsinput_mcu_request(struct rsinput_driver *drv, u8 type, const u8 *data, size_t len,
++                               u8 want0, u8 want1, unsigned int timeout_ms)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    u8 frame[MCU_PKT_SIZE_MIN + MCU_CHUNK];
++    size_t frame_len;
++    ssize_t written;
++    int error = 0;
++
++    spin_lock(&mcu->rx_lock);
++    mcu->want[0] = want0;
++    mcu->want[1] = want1;
++    mcu->reply_len = 0;
++    mcu->want_active = true;
++    reinit_completion(&mcu->reply_done);
++    spin_unlock(&mcu->rx_lock);
++
++    frame_len = rsinput_encode_frame(drv, frame, type, data, len);
++    rsinput_mcu_log(drv, "tx", frame, frame_len);
++    written = serdev_device_write(drv->serdev, frame, frame_len,
++                                  msecs_to_jiffies(MCU_WRITE_TIMEOUT_MS));
++    if (written < 0)
++        error = written;
++    else if (written != frame_len)
++        error = -EIO;
++    else if (!wait_for_completion_timeout(&mcu->reply_done, msecs_to_jiffies(timeout_ms)))
++        error = -ETIMEDOUT;
++
++    spin_lock(&mcu->rx_lock);
++    mcu->want_active = false;
++    spin_unlock(&mcu->rx_lock);
++    if (error)
++        dev_dbg(&drv->serdev->dev, "mcu no reply %02x/%02x: %d\n", want0, want1, error);
++    return error;
++}
++
++static int rsinput_mcu_command(struct rsinput_driver *drv, u8 sub_command, u8 want,
++                               unsigned int timeout_ms)
++{
++    return rsinput_mcu_request(drv, CMD_COMMOD, &sub_command, 1, want, want, timeout_ms);
++}
++
++static const char *rsinput_mcu_side_name(enum rsinput_mcu_side side)
++{
++    static const char * const names[] = {
++        [MCU_SIDE_UNKNOWN] = "unknown",
++        [MCU_SIDE_APP] = "application",
++        [MCU_SIDE_BOOTLOADER] = "bootloader",
++        [MCU_SIDE_SILENT] = "silent",
++    };
++
++    return names[side];
++}
++
++/*
++ * GET_VERSION for MCU_DETECT_WINDOW_MS (tg_detect_locked). The bootloader
++ * answers "B..." and may do so for a while after reset before it starts a
++ * valid application, so it counts only if the application never answers.
++ */
++static int rsinput_mcu_detect(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    unsigned long deadline = jiffies + msecs_to_jiffies(MCU_DETECT_WINDOW_MS);
++    bool bootloader = false;
++    size_t len;
++    int error;
++
++    mcu->side = MCU_SIDE_UNKNOWN;
++    mcu->version[0] = '\0';
++    do {
++        if (READ_ONCE(mcu->abort))
++            return -ECANCELED;
++        error = rsinput_mcu_command(drv, DATA_COMMOD_VERSION, DATA_COMMOD_VERSION,
++                                    MCU_VERSION_TIMEOUT_MS);
++        if (error == -ETIMEDOUT || (!error && mcu->reply_len < 2))
++            continue;
++        if (error)
++            return error;
++        len = min(mcu->reply_len - 1, sizeof(mcu->version) - 1);
++        memcpy(mcu->version, &mcu->reply[1], len);
++        mcu->version[len] = '\0';
++        if (mcu->reply[1] != 'B') {
++            mcu->side = MCU_SIDE_APP;
++            return 0;
++        }
++        bootloader = true;
++    } while (time_before(jiffies, deadline));
++
++    mcu->side = bootloader ? MCU_SIDE_BOOTLOADER : MCU_SIDE_SILENT;
++    return 0;
++}
++
++/* Whether GET_VERSION names the last flashed image, as "V", two digits, then the image's text. */
++static bool rsinput_mcu_version_matches(const struct rsinput_mcu *mcu)
++{
++    const char *version = mcu->version;
++
++    return version[0] == 'V' && isdigit(version[1]) && isdigit(version[2]) &&
++           !strcmp(&version[3], mcu->image_version);
++}
++
++/*
++ * The application answers. Checks its version against an image flashed
++ * since the module loaded, sends set_parameter as the driver does at probe
++ * and counts the reports that follow.
++ */
++static int rsinput_mcu_verify_app(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    u8 params[10];
++    int error;
++
++    if (mcu->image_version[0] && !rsinput_mcu_version_matches(mcu)) {
++        dev_err(dev, "mcu version \"%s\" does not match the flashed image (V%%02d%s)\n",
++                mcu->version, mcu->image_version);
++        return -EIO;
++    }
++
++    rsinput_param_payload(drv, params);
++    error = rsinput_mcu_request(drv, CMD_COMMOD, params, sizeof(params),
++                                DATA_COMMOD_SET_PAR, DATA_COMMOD_SET_PAR, MCU_VERSION_TIMEOUT_MS);
++    /* The stock image queues its set_parameter reply behind reports, so a missing one is not an error. */
++    if (error && error != -ETIMEDOUT)
++        return error;
++
++    spin_lock(&mcu->rx_lock);
++    mcu->rx_reports = 0;
++    spin_unlock(&mcu->rx_lock);
++    msleep(MCU_REPORT_WINDOW_MS);
++    spin_lock(&mcu->rx_lock);
++    mcu->reports = mcu->rx_reports;
++    spin_unlock(&mcu->rx_lock);
++
++    dev_info(dev, "mcu %u reports in %d ms\n", mcu->reports, MCU_REPORT_WINDOW_MS);
++    return mcu->reports < MCU_MIN_REPORTS ? -EIO : 0;
++}
++
++static int rsinput_mcu_probe(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    int error;
++
++    error = rsinput_mcu_detect(drv);
++    if (error)
++        return error;
++    dev_info(&drv->serdev->dev, "mcu %s answers \"%s\"\n",
++             rsinput_mcu_side_name(mcu->side), mcu->version);
++    switch (mcu->side) {
++    case MCU_SIDE_APP:
++        return rsinput_mcu_verify_app(drv);
++    case MCU_SIDE_BOOTLOADER:
++        return 0;
++    default:
++        return -ENODEV;
++    }
++}
++
++static int rsinput_mcu_open_port(struct rsinput_driver *drv)
++{
++    int error;
++
++    error = serdev_device_open(drv->serdev);
++    if (error)
++        return error;
++    serdev_device_set_flow_control(drv->serdev, false);
++    serdev_device_set_baudrate(drv->serdev, 115200);
++    return 0;
++}
++
++/*
++ * Cuts the MCU supply and the enable line for MCU_POWER_OFF_MS, then powers
++ * it as at probe and probes it at once. The port is closed while the supply
++ * is off so the UART cannot feed the MCU (tg_power_off_locked).
++ */
++static int rsinput_mcu_power_cycle(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    int error, off_error;
++
++    serdev_device_close(drv->serdev);
++    off_error = rsinput_power_off(drv);
++    if (off_error) {
++        dev_err(dev, "mcu supply could not be disabled: %d\n", off_error);
++    } else {
++        mcu->vdd_still_on = regulator_is_enabled(drv->vdd) > 0;
++        if (mcu->vdd_still_on)
++            dev_warn(dev, "mcu supply stays on (shared or always-on): the MCU may not lose power\n");
++        msleep(MCU_POWER_OFF_MS);
++    }
++
++    error = rsinput_mcu_open_port(drv);
++    if (error) {
++        dev_err(dev, "mcu port does not reopen: %d, the gamepad stays off until the module is reloaded\n",
++                error);
++        return error;
++    }
++    error = rsinput_power_on(drv);
++    if (error) {
++        dev_err(dev, "mcu supply could not be enabled: %d\n", error);
++        return error;
++    }
++    if (off_error)
++        return off_error;
++
++    mcu->power_cycled_since_transfer = true;
++    dev_info(dev, "mcu power cycled (%d ms off)\n", MCU_POWER_OFF_MS);
++    return rsinput_mcu_probe(drv);
++}
++
++/* On 0xE9 the stock application erases its info page (the valid marker) and resets into the bootloader. */
++static int rsinput_mcu_enter_bootloader(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    int error;
++
++    error = rsinput_mcu_detect(drv);
++    if (error)
++        return error;
++    if (mcu->side == MCU_SIDE_SILENT) {
++        dev_err(dev, "mcu does not answer GET_VERSION: nothing was sent\n");
++        return -ENODEV;
++    }
++    if (mcu->side == MCU_SIDE_BOOTLOADER) {
++        dev_info(dev, "mcu bootloader already answers \"%s\": nothing was sent\n", mcu->version);
++        return 0;
++    }
++
++    dev_info(dev, "mcu application answers \"%s\": sending 0xE9, which erases its info page\n",
++             mcu->version);
++    /* Sent once, as the stock driver does, because a repeat would reach the bootloader. */
++    error = rsinput_mcu_command(drv, MCU_UPGRADE_START, MCU_UPGRADE_READY, MCU_READY_TIMEOUT_MS);
++    if (!error) {
++        mcu->side = MCU_SIDE_BOOTLOADER;
++        dev_info(dev, "mcu bootloader ready (0xEA)\n");
++        return 0;
++    }
++    if (error != -ETIMEDOUT)
++        return error;
++
++    error = rsinput_mcu_detect(drv);
++    if (error)
++        return error;
++    switch (mcu->side) {
++    case MCU_SIDE_APP:
++        dev_err(dev, "mcu sent no 0xEA and the application still answers: nothing was changed\n");
++        return -EIO;
++    case MCU_SIDE_BOOTLOADER:
++        dev_info(dev, "mcu sent no 0xEA, but the bootloader answers \"%s\"\n", mcu->version);
++        return 0;
++    default:
++        dev_err(dev, "mcu sent no 0xEA and no answer: state unknown, run power_cycle\n");
++        return -ETIMEDOUT;
++    }
++}
++
++/* Records size, CRC, sha256 and version of an image that passes the checks of tg_check_image. */
++static int rsinput_mcu_check_image(struct rsinput_driver *drv, const u8 *image, size_t size)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    static const char format[] = "V%02d";
++    u32 sp, reset;
++    size_t i, len;
++
++    if (size < MCU_VECTOR_BYTES || size > MCU_APP_AREA || size % 4) {
++        dev_err(dev, "mcu image size %zu is not a multiple of 4 from %d to %d\n",
++                size, MCU_VECTOR_BYTES, MCU_APP_AREA);
++        return -EINVAL;
++    }
++    /* The bootloader starts whatever it stored, so an image that faults before its link is up stays. */
++    sp = get_unaligned_le32(&image[0]);
++    reset = get_unaligned_le32(&image[4]);
++    if (sp <= MCU_SRAM_BASE || sp > MCU_SRAM_BASE + MCU_SRAM_MIN || sp % 8) {
++        dev_err(dev, "mcu image initial SP 0x%08x is not 8-byte aligned inside SRAM\n", sp);
++        return -EINVAL;
++    }
++    if (!(reset & 1) || reset - 1 < MCU_APP_BASE + MCU_VECTOR_BYTES ||
++        reset - 1 >= MCU_APP_BASE + size) {
++        dev_err(dev, "mcu image reset vector 0x%08x is not odd or not inside the image\n", reset);
++        return -EINVAL;
++    }
++
++    mcu->image_size = size;
++    mcu->image_crc = crc_itu_t(0, image, size);
++    sha256(image, size, mcu->image_sha256);
++    mcu->image_version[0] = '\0';
++    for (i = 0; i + sizeof(format) - 1 <= size; i++) {
++        if (memcmp(&image[i], format, sizeof(format) - 1))
++            continue;
++        i += sizeof(format) - 1;
++        for (len = 0; i + len < size && len < sizeof(mcu->image_version) - 1 &&
++             image[i + len] >= 0x20 && image[i + len] <= 0x7e; len++)
++            mcu->image_version[len] = image[i + len];
++        mcu->image_version[len] = '\0';
++        break;
++    }
++    dev_info(dev, "mcu image %s: %zu bytes, CRC-16/XMODEM 0x%04x, sha256 %*phN, version V%%02d%s\n",
++             MCU_FW_NAME, size, mcu->image_crc, SHA256_DIGEST_SIZE, mcu->image_sha256,
++             mcu->image_version);
++    return 0;
++}
++
++/*
++ * File info (0xEB, size and CRC-16/XMODEM as BE32), the image in 256-byte
++ * data frames each acknowledged, then 0xED. Each frame is sent once. The
++ * bootloader does not check the CRC, so a repeated frame that was stored
++ * could be marked valid. Every failure leaves the bootloader resident.
++ */
++static int rsinput_mcu_transfer(struct rsinput_driver *drv, const u8 *image, size_t size)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    u8 info[9] = { MCU_UPGRADE_PARAM };
++    size_t n;
++    int error;
++
++    put_unaligned_be32(size, &info[1]);
++    put_unaligned_be32(mcu->image_crc, &info[5]);
++    mcu->sent = 0;
++    mcu->power_cycled_since_transfer = false;
++    error = rsinput_mcu_request(drv, CMD_COMMOD, info, sizeof(info),
++                                MCU_UPGRADE_PARAM, MCU_UPGRADE_ACK, MCU_PARAM_TIMEOUT_MS);
++    if (error) {
++        dev_err(dev, "mcu no answer to the file info: %d, the bootloader stays resident\n", error);
++        return error;
++    }
++
++    while (mcu->sent < size) {
++        if (READ_ONCE(mcu->abort)) {
++            dev_info(dev, "mcu transfer aborted at %zu of %zu bytes, the bootloader stays resident\n",
++                     mcu->sent, size);
++            return -ECANCELED;
++        }
++        n = min_t(size_t, size - mcu->sent, MCU_CHUNK);
++        error = rsinput_mcu_request(drv, MCU_TYPE_DATA, &image[mcu->sent], n,
++                                    MCU_UPGRADE_ACK, MCU_UPGRADE_PARAM, MCU_CHUNK_TIMEOUT_MS);
++        if (error) {
++            dev_err(dev, "mcu no acknowledgement at %zu of %zu bytes: %d, the bootloader stays resident\n",
++                    mcu->sent, size, error);
++            return error;
++        }
++        mcu->sent += n;
++    }
++
++    return rsinput_mcu_command(drv, MCU_UPGRADE_LAST, MCU_UPGRADE_DONE, MCU_DONE_TIMEOUT_MS);
++}
++
++/* The stock bootloader flow (tg_flash_locked), only while the bootloader answers. */
++static int rsinput_mcu_flash_image(struct rsinput_driver *drv, const u8 *image, size_t size)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    int error;
++
++    error = rsinput_mcu_detect(drv);
++    if (error)
++        return error;
++    if (mcu->side == MCU_SIDE_APP) {
++        dev_err(dev, "mcu application answers \"%s\": run enter_bootloader first, nothing was sent\n",
++                mcu->version);
++        return -EPERM;
++    }
++    if (mcu->side == MCU_SIDE_SILENT) {
++        dev_err(dev, "mcu does not answer GET_VERSION: nothing was sent\n");
++        return -ENODEV;
++    }
++
++    error = rsinput_mcu_command(drv, MCU_UPGRADE_START, MCU_UPGRADE_READY, MCU_READY_TIMEOUT_MS);
++    if (error == -ETIMEDOUT && !mcu->power_cycled_since_transfer) {
++        dev_err(dev, "mcu bootloader sent no 0xEA and may hold a partial transfer: run power_cycle, then flash\n");
++        return -EAGAIN;
++    }
++    if (error && error != -ETIMEDOUT)
++        return error;
++    if (error)
++        dev_info(dev, "mcu bootloader sent no 0xEA after a power cycle: continuing\n");
++
++    dev_info(dev, "mcu bootloader ready, sending %zu bytes in %zu frames\n",
++             size, DIV_ROUND_UP(size, MCU_CHUNK));
++    error = rsinput_mcu_transfer(drv, image, size);
++    if (error && !(error == -ETIMEDOUT && mcu->sent == size))
++        return error;
++    if (error) {
++        dev_info(dev, "mcu sent no 0xEE after 0xED: checking which side runs\n");
++    } else {
++        dev_info(dev, "mcu 0xEE received: the image is marked valid\n");
++        /* The stock flow answers 0xEE with a NOP, harmless if unanswered. */
++        error = rsinput_mcu_command(drv, MCU_NOP, MCU_NOP, MCU_NOP_TIMEOUT_MS);
++        if (error && error != -ETIMEDOUT)
++            return error;
++    }
++
++    error = rsinput_mcu_probe(drv);
++    if (!error && mcu->side == MCU_SIDE_BOOTLOADER) {
++        dev_info(dev, "mcu bootloader still answers: run power_cycle, then probe\n");
++        return -EAGAIN;
++    }
++    return error;
++}
++
++static int rsinput_mcu_flash(struct rsinput_driver *drv)
++{
++    const struct firmware *fw;
++    int error;
++
++    error = request_firmware_direct(&fw, MCU_FW_NAME, &drv->serdev->dev);
++    if (error) {
++        dev_err(&drv->serdev->dev, "mcu image %s not in the firmware search path: %d\n",
++                MCU_FW_NAME, error);
++        return error;
++    }
++    error = rsinput_mcu_check_image(drv, fw->data, fw->size);
++    if (!error)
++        error = rsinput_mcu_flash_image(drv, fw->data, fw->size);
++    release_firmware(fw);
++    return error;
++}
++
++static const struct rsinput_mcu_step {
++    const char *word;
++    int (*run)(struct rsinput_driver *drv);
++} rsinput_mcu_steps[] = {
++    { "probe", rsinput_mcu_probe },
++    { "power_cycle", rsinput_mcu_power_cycle },
++    { "enter_bootloader", rsinput_mcu_enter_bootloader },
++    { "flash", rsinput_mcu_flash },
+ };
+ 
++/* Called with step_lock held. Input reporting stops for the step and resumes after it. */
++static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_step *step)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    int error;
++
++    mcu->step = step->word;
++    mcu->result = -EINPROGRESS;
++    WRITE_ONCE(mcu->abort, false);
++    dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
++    WRITE_ONCE(mcu->owns_link, true);
++    rsinput_release_inputs(drv);
++
++    error = step->run(drv);
++
++    WRITE_ONCE(mcu->owns_link, false);
++    mcu->result = error;
++    dev_info(dev, "mcu_update %s: result %d, mcu %s \"%s\", input path restored\n",
++             step->word, error, rsinput_mcu_side_name(mcu->side), mcu->version);
++    return error;
++}
++
++static ssize_t mcu_update_store(struct device *dev, struct device_attribute *attr,
++                                const char *buf, size_t count)
++{
++    struct rsinput_driver *drv = dev_get_drvdata(dev);
++    struct rsinput_mcu *mcu = &drv->mcu;
++    int error;
++
++    if (sysfs_streq(buf, "abort")) {
++        WRITE_ONCE(mcu->abort, true);
++        dev_info(dev, "mcu_update abort requested%s\n",
++                 mutex_is_locked(&mcu->step_lock) ? "" : ", no step runs");
++        return count;
++    }
++    if (sysfs_streq(buf, "status")) {
++        dev_info(dev, "mcu_update status: last step %s result %d, mcu %s \"%s\", sent %zu of %zu\n",
++                 mcu->step, mcu->result, rsinput_mcu_side_name(mcu->side), mcu->version,
++                 mcu->sent, mcu->image_size);
++        return count;
++    }
++
++    for (unsigned int i = 0; i < ARRAY_SIZE(rsinput_mcu_steps); i++) {
++        if (!sysfs_streq(buf, rsinput_mcu_steps[i].word))
++            continue;
++        if (!mutex_trylock(&mcu->step_lock))
++            return -EBUSY;
++        error = rsinput_mcu_run(drv, &rsinput_mcu_steps[i]);
++        mutex_unlock(&mcu->step_lock);
++        return error ?: count;
++    }
++    return -EINVAL;
++}
++
++static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++    struct rsinput_driver *drv = dev_get_drvdata(dev);
++    struct rsinput_mcu *mcu = &drv->mcu;
++
++    return sysfs_emit(buf,
++                      "state %s\nstep %s\nresult %d\nmcu %s\nversion %s\n"
++                      "power_cycled_since_transfer %d\nvdd_still_on_at_power_off %d\n"
++                      "reports %u\nimage %zu bytes crc16 0x%04x sha256 %*phN\nsent %zu\n",
++                      mutex_is_locked(&mcu->step_lock) ? "running" : "idle", mcu->step,
++                      mcu->result, rsinput_mcu_side_name(mcu->side), mcu->version,
++                      mcu->power_cycled_since_transfer, mcu->vdd_still_on, mcu->reports,
++                      mcu->image_size, mcu->image_crc, SHA256_DIGEST_SIZE, mcu->image_sha256,
++                      mcu->sent);
++}
++static DEVICE_ATTR_ADMIN_RW(mcu_update);
++
++static void rsinput_mcu_init(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    int error;
++
++    mutex_init(&mcu->step_lock);
++    spin_lock_init(&mcu->rx_lock);
++    init_completion(&mcu->reply_done);
++    mcu->step = "none";
++    error = device_create_file(&drv->serdev->dev, &dev_attr_mcu_update);
++    if (error)
++        dev_warn(&drv->serdev->dev, "mcu_update attribute unavailable: %d\n", error);
++    else
++        dev_info(&drv->serdev->dev, "mcu_update attribute created, no step runs until written\n");
++}
++
+ static void rsinput_rumble_work(struct work_struct *work)
+ {
+     struct rsinput_driver *drv =
+@@ -1075,12 +1800,18 @@ static int rsinput_probe(struct serdev_device *serdev) {
+             dev_warn(&serdev->dev, "paddle forwarding unavailable: %d\n", error);
+     }
+ 
++    if (mcu_update)
++        rsinput_mcu_init(drv);
++
+     return 0;
+ }
+ 
+ static void rsinput_remove(struct serdev_device *serdev) {
+     struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
+ 
++    /* Waits for a running update step. */
++    if (mcu_update)
++        device_remove_file(&serdev->dev, &dev_attr_mcu_update);
+     rsinput_paddles_stop();
+     serdev_device_close(serdev);
+     cancel_delayed_work_sync(&drv->chord_work);
+@@ -1103,6 +1834,13 @@ static int rsinput_suspend(struct device *dev)
+     struct rsinput_driver *drv = dev_get_drvdata(dev);
+     int error;
+ 
++    /* A running update step keeps the system awake. */
++    if (mcu_update) {
++        if (!mutex_trylock(&drv->mcu.step_lock))
++            return -EBUSY;
++        mutex_unlock(&drv->mcu.step_lock);
++    }
++
+     /* a pending rumble start must not fire into or after haptics suspend */
+     if (drv->rumble_work.func)
+         cancel_work_sync(&drv->rumble_work);
+@@ -1112,20 +1850,11 @@ static int rsinput_suspend(struct device *dev)
+      * UART IRQ can be disabled as spurious. rsinput_resume() powers the
+      * MCU back on through rsinput_init_commands().
+      */
+-    if (drv->enable_gpio)
+-        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+-
+-    if (drv->reset_gpio)
+-        gpiod_set_value_cansleep(drv->reset_gpio, 0);
+-
+-    if (!drv->vdd_off) {
+-        error = regulator_disable(drv->vdd);
+-        if (error) {
+-            dev_err(dev, "Failed to disable MCU supply: %d\n", error);
+-            rsinput_init_commands(drv);
+-            return error;
+-        }
+-        drv->vdd_off = true;
++    error = rsinput_power_off(drv);
++    if (error) {
++        dev_err(dev, "Failed to disable MCU supply: %d\n", error);
++        rsinput_init_commands(drv);
++        return error;
+     }
+ 
+     return 0;
+-- 
+2.56.1
+

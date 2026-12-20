@@ -1,0 +1,79 @@
+name: Build rsinput with the MCU update path
+
+# Branch-only build: the PR patches of cerroverb/armada plus patches/1325 (mcu_update, off by default) against
+# Armada's newest kernel, with W=1 on the driver. Artifact only, never the release.
+on:
+  push:
+    branches: [mcu-update]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: fedora:44
+    steps:
+      - name: Install build tools
+        run: |
+          dnf -y install gcc binutils make bc bison flex openssl-devel elfutils-libelf-devel \
+            dwarves zstd xz cpio patch curl perl-interpreter python3 findutils diffutils gawk \
+            grep sed coreutils hostname gzip tar kmod git
+          dnf -y upgrade zstd
+
+      - uses: actions/checkout@v4
+
+      - name: Fetch Armada and the PR branches
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/armada-os/armada.git armada
+          git -C armada remote add fork https://github.com/cerroverb/armada.git
+          git -C armada fetch --filter=blob:none fork \
+            rsinput-report-rate:refs/remotes/fork/rsinput-report-rate \
+            direct-controller-mode:refs/remotes/fork/direct-controller-mode
+
+      - name: Build the module
+        run: |
+          set -euo pipefail
+          series() { git -C armada show "$1:packages/kernel/patches/series" | sed 's/#.*//' | awk 'NF {print $1}' | sort; }
+          mkdir -p all-patches
+          for branch in rsinput-report-rate direct-controller-mode; do
+            base=$(git -C armada merge-base origin/main "fork/$branch")
+            for name in $(comm -13 <(series "$base") <(series "fork/$branch")); do
+              git -C armada show "fork/$branch:packages/kernel/patches/$name" > "all-patches/$name"
+            done
+          done
+          cp patches/*.patch all-patches/
+          ls all-patches
+          commit=$(git -C armada rev-parse origin/main)
+          KEEP_SRC=$PWD/tree ./build-module.sh armada "$commit" all-patches out/rsinput.ko
+          modinfo out/rsinput.ko | grep -E 'vermagic|mcu_update'
+
+      - name: W=1
+        # KEEP_SRC holds Armada's tree with only Armada's patches; the extra patches go on top.
+        run: |
+          set -euo pipefail
+          cd tree
+          for p in ../all-patches/*.patch; do patch -p1 -s --forward --no-backup-if-mismatch < "$p"; done
+          make -s defconfig
+          # The same config as build-module.sh: defconfig plus Armada's fragment without trailing comments.
+          git -C ../armada show origin/main:packages/kernel/config/armada-kernel.config.overrides \
+            | sed -E '/^[[:space:]]*CONFIG_[A-Z0-9_]+=/ s/[[:space:]]*#.*$//' > ../frag
+          bash scripts/kconfig/merge_config.sh .config ../frag > /dev/null
+          make -s -j"$(nproc)" modules_prepare
+          mkdir ../chk
+          cp drivers/input/joystick/rsinput.c ../chk/
+          echo 'obj-m := rsinput.o' > ../chk/Kbuild
+          make -j"$(nproc)" M=../chk KBUILD_MODPOST_WARN=1 W=1 modules 2>&1 | tee ../static.log
+          ! grep -E 'rsinput\.c:[0-9]+:[0-9]+: (warning|error)' ../static.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsinput-mcu-update
+          path: |
+            out/rsinput.ko
+            static.log
