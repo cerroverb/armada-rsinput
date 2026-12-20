@@ -1,4 +1,4 @@
-From 0a480bee1430d46a6ac8a23185374f01a89cffff Mon Sep 17 00:00:00 2001
+From 39c0f844e28e978057838e77051d796c962ada0e Mon Sep 17 00:00:00 2001
 From: cerroverb <84094990+cerroverb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 06:39:23 +0000
 Subject: [PATCH] input: rsinput: decode the diagnostic counters in mcu_status
@@ -16,10 +16,10 @@ Replies without the counters are decoded as before.
  1 file changed, 57 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
-index add936f7f..d63885e8f 100644
+index 0c47cdc9c..72139a387 100644
 --- a/drivers/input/joystick/rsinput.c
 +++ b/drivers/input/joystick/rsinput.c
-@@ -249,7 +249,22 @@ module_param(axis_righty_antideadzone,int,0660);
+@@ -254,7 +254,22 @@ module_param(axis_righty_antideadzone,int,0660);
  #define MCU_STATUS                0xF0
  #define MCU_STATUS_REPLY_LEN      17
  #define MCU_STATUS_TIMEOUT_MS     500
@@ -43,7 +43,7 @@ index add936f7f..d63885e8f 100644
  
  /*
   * Link speed request of the modified firmware (odin3-mcu-firmware mod/src/link):
-@@ -332,7 +347,7 @@ struct rsinput_mcu {
+@@ -337,7 +352,7 @@ struct rsinput_mcu {
      spinlock_t rx_lock;
      bool want_active;
      u8 want[2];
@@ -52,7 +52,7 @@ index add936f7f..d63885e8f 100644
      size_t reply_len;
      unsigned int rx_reports;
      struct completion reply_done;
-@@ -1565,6 +1580,41 @@ static const struct {
+@@ -1596,6 +1611,41 @@ static const struct {
      { BIT(28), "sw" }, { BIT(29), "fwdgt" }, { BIT(30), "wwdgt" }, { BIT(31), "lp" },
  };
  
@@ -94,7 +94,7 @@ index add936f7f..d63885e8f 100644
  static int rsinput_mcu_status(struct rsinput_driver *drv)
  {
      struct rsinput_mcu *mcu = &drv->mcu;
-@@ -1600,8 +1650,11 @@ static int rsinput_mcu_status(struct rsinput_driver *drv)
+@@ -1631,8 +1681,11 @@ static int rsinput_mcu_status(struct rsinput_driver *drv)
                           separator, rsinput_mcu_reset_flags[i].name);
          separator = ",";
      }
