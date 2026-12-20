@@ -1,7 +1,7 @@
-From bdc66d1b1c52b07ebe1d0e18d92adf444e9576dc Mon Sep 17 00:00:00 2001
+From 74e18c17b4258ebf142e7c44668e720ad671a6c0 Mon Sep 17 00:00:00 2001
 From: cerroverb <84094990+cerroverb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 05:11:46 +0000
-Subject: [PATCH] input: rsinput: report_rate attribute with the test path
+Subject: [PATCH 2/2] input: rsinput: report_rate attribute with the test path
 
 The report rate of the controller MCU could so far only be estimated on
 a device from the UART interrupt rate. With mcu_update set, add a
@@ -16,7 +16,7 @@ Without mcu_update nothing changes.
  1 file changed, 36 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
-index 154ff5f6c..062acc4fe 100644
+index 8b2a2463c..add936f7f 100644
 --- a/drivers/input/joystick/rsinput.c
 +++ b/drivers/input/joystick/rsinput.c
 @@ -16,6 +16,8 @@
@@ -28,7 +28,7 @@ index 154ff5f6c..062acc4fe 100644
  #include <linux/kernel.h>
  #include <linux/module.h>
  #include <linux/minmax.h>
-@@ -374,6 +376,8 @@ struct rsinput_driver {
+@@ -382,6 +384,8 @@ struct rsinput_driver {
      /* jiffies of the last frame with a valid checksum. */
      unsigned long last_frame;
      struct delayed_work link_watch;
@@ -37,7 +37,7 @@ index 154ff5f6c..062acc4fe 100644
  };
  
  static const unsigned int keymap[] = {
-@@ -883,10 +887,13 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+@@ -891,10 +895,13 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
              }
          } else {
              WRITE_ONCE(drv->last_frame, jiffies);
@@ -53,7 +53,7 @@ index 154ff5f6c..062acc4fe 100644
          }
  
          consumed += frame_length;
-@@ -1675,6 +1682,27 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
+@@ -1687,6 +1694,27 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
  }
  static DEVICE_ATTR_ADMIN_RW(mcu_update);
  
@@ -81,7 +81,7 @@ index 154ff5f6c..062acc4fe 100644
  /* The request and reply state, used by the update steps and by the link speed request. */
  static void rsinput_mcu_init_state(struct rsinput_driver *drv)
  {
-@@ -1696,6 +1724,9 @@ static void rsinput_mcu_init(struct rsinput_driver *drv)
+@@ -1708,6 +1736,9 @@ static void rsinput_mcu_init(struct rsinput_driver *drv)
          dev_warn(&drv->serdev->dev, "mcu_update attribute unavailable: %d\n", error);
      else
          dev_info(&drv->serdev->dev, "mcu_update attribute created, no step runs until written\n");
@@ -91,7 +91,7 @@ index 154ff5f6c..062acc4fe 100644
  }
  
  static void rsinput_rumble_work(struct work_struct *work)
-@@ -2162,8 +2193,10 @@ static void rsinput_remove(struct serdev_device *serdev) {
+@@ -2174,8 +2205,10 @@ static void rsinput_remove(struct serdev_device *serdev) {
      struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
  
      /* Waits for a running update step. */
