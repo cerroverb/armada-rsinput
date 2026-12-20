@@ -1,0 +1,378 @@
+From 8e7829cf265671b280c48ece02094f3b1995c99d Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0000
+Subject: [PATCH] input: rsinput: optional faster link to the MCU
+
+The controller MCU starts at 115200 baud, which takes 2 ms for a 23-byte
+report and caps the report rate. A modified firmware can switch its UART
+on request (sub-command 0xF1 with the rate as u32 little endian). It
+answers at the old rate with 0xF1, a status byte and the rate, switches
+once the answer has left, and goes back to 115200 by itself when no valid
+frame arrives at the new rate within 200 ms, or after 4 line errors with
+no valid frame in between. The stock firmware never answers 0xF1.
+
+Add link_baud, 0 by default. Without it nothing changes. With 230400,
+460800, 921600 or 1000000 the driver, after set_parameter at every power
+on, sends the request, follows the MCU after the answer and confirms the
+new rate with GET_VERSION (3 tries of 40 ms). Without an answer, a refusal
+or a confirmation, it goes back to 115200, waits until the MCU has done the
+same, and does not ask again until the module is reloaded. While the link
+runs faster, 500 ms without a valid frame (an MCU reset or its own
+fallback) bring the host back to 115200 and start the reports again; the
+next power on asks again. Every mcu_update step first asks for 115200, so
+the update path runs on the link it was proven on.
+
+The sequence and the timeouts follow tg_switch_baud_locked in
+thor-gamepad.c of https://github.com/AYNThorOS/android_kernel_ayn_common-modules
+(commit 8bb8fe8, GPL-2.0-only) and SET_BAUD in docs/PROTOCOL.md of
+https://github.com/AYNThorOS/thor-gamepad-mcu (commit 8b3df3f).
+
+GET_VERSION and set_parameter move into rsinput_start_reports, shared by
+power on and the fallback, and the request state of the update path is
+set up at probe for both users.
+---
+ drivers/input/joystick/rsinput.c | 234 +++++++++++++++++++++++++++++--
+ 1 file changed, 221 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index f03b4a626..11628e76a 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -67,6 +67,11 @@ static bool mcu_update;
+ module_param(mcu_update, bool, 0444);
+ MODULE_PARM_DESC(mcu_update, "Create the root-only mcu_update attribute for the stock MCU bootloader");
+ 
++/* Off by default. Without it the link stays at 115200 as before. */
++static unsigned int link_baud;
++module_param(link_baud, uint, 0444);
++MODULE_PARM_DESC(link_baud, "Ask the MCU for 230400, 460800, 921600 or 1000000 baud after each power on (needs a firmware with the link speed request; 0 keeps 115200)");
++
+ #define RSINPUT_CHORD_STEP_MS 80
+ #define RSINPUT_CHORD_QUEUE   8
+ 
+@@ -221,6 +226,31 @@ module_param(axis_righty_antideadzone,int,0660);
+ /* Supply off time of power_cycle, long enough for the MCU rail to fall (not measured). */
+ #define MCU_POWER_OFF_MS          1000
+ 
++/*
++ * Link speed request of the modified firmware (odin3-mcu-firmware mod/src/link):
++ * sub-command 0xF1 with the rate (u32 little endian), answered at the old rate
++ * with 0xF1, a status byte and the rate; the MCU then switches and keeps the
++ * new rate only if a valid frame arrives within 200 ms. The sequence and the
++ * timeouts follow tg_switch_baud_locked in thor-gamepad.c (see above) and
++ * docs/PROTOCOL.md SET_BAUD of AYNThorOS/thor-gamepad-mcu (commit 8b3df3f).
++ * The stock firmware never answers 0xF1, so the link then stays at 115200.
++ */
++#define MCU_BAUD_DEFAULT          115200
++#define MCU_LINK_SPEED            0xF1
++#define MCU_LINK_SPEED_OK         0
++#define MCU_LINK_REPLY_LEN        6
++/* The reply waits behind a report and the firmware's log of the unknown sub-command on its debug UART. */
++#define MCU_LINK_REPLY_TIMEOUT_MS 100
++/* The MCU switches up to about 2 ms after its reply has left. */
++#define MCU_LINK_SETTLE_US        5000
++#define MCU_LINK_CONFIRM_TIMEOUT_MS 40
++#define MCU_LINK_CONFIRM_TRIES    3
++/* The MCU goes back to 115200 by itself 200 ms after a switch nobody confirmed. */
++#define MCU_LINK_FALLBACK_MS      300
++/* No valid frame this long at the faster rate: both sides go back to 115200. */
++#define MCU_LINK_SILENCE_MS       500
++#define MCU_LINK_WATCH_MS         250
++
+ #define MCU_FW_NAME               "rsinput-mcu-update.bin"
+ #define MCU_APP_BASE              0x08002800u
+ #define MCU_APP_AREA              (22 * 1024)
+@@ -303,6 +333,15 @@ struct rsinput_driver {
+     /* The release of a dropped press is dropped too. */
+     bool chord_dropped;
+     struct rsinput_mcu mcu;
++    /* link_baud when it is a supported rate, else 0. */
++    unsigned int link_target;
++    /* Rate the host UART runs at. */
++    unsigned int link_rate;
++    /* The MCU did not take link_target once: 115200 until the module is reloaded. */
++    bool link_failed;
++    /* jiffies of the last frame with a valid checksum. */
++    unsigned long last_frame;
++    struct delayed_work link_watch;
+ };
+ 
+ static const unsigned int keymap[] = {
+@@ -518,14 +557,13 @@ static int rsinput_power_off(struct rsinput_driver *drv)
+     return 0;
+ }
+ 
+-static int rsinput_init_commands(struct rsinput_driver *drv) {
+-    int error;
++static bool rsinput_link_set_host(struct rsinput_driver *drv, unsigned int rate);
++static void rsinput_link_start(struct rsinput_driver *drv);
+ 
+-    error = rsinput_power_on(drv);
+-    if (error)
+-        return error;
++/* GET_VERSION, then set_parameter, which starts the reports. */
++static int rsinput_start_reports(struct rsinput_driver *drv) {
++    int error;
+ 
+-    msleep(100);
+     uint8_t version_request[] = {DATA_COMMOD_VERSION};
+     error = rsinput_send_command(drv, CMD_COMMOD, version_request, sizeof(version_request));
+     if (error < 0) {
+@@ -546,6 +584,24 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
+     return 0;
+ }
+ 
++static int rsinput_init_commands(struct rsinput_driver *drv) {
++    int error;
++
++    /* The MCU starts at 115200 after a power on. */
++    if (drv->link_rate != MCU_BAUD_DEFAULT)
++        rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
++    error = rsinput_power_on(drv);
++    if (error)
++        return error;
++
++    msleep(100);
++    error = rsinput_start_reports(drv);
++    if (error)
++        return error;
++    rsinput_link_start(drv);
++    return 0;
++}
++
+ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
+     switch (data[FRAME_POS_DATA_1]) {
+         case DATA_COMMOD_VERSION:
+@@ -774,12 +830,15 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+         if (avail < frame_length)
+             break;
+ 
+-        if (compute_checksum(frame, frame_length) != frame[frame_length - 1])
++        if (compute_checksum(frame, frame_length) != frame[frame_length - 1]) {
+             dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
+-        else if (to_mcu)
+-            rsinput_mcu_frame(drv, frame, payload_length);
+-        else
+-            rsinput_process_data(drv, frame, frame_length);
++        } else {
++            WRITE_ONCE(drv->last_frame, jiffies);
++            if (to_mcu)
++                rsinput_mcu_frame(drv, frame, payload_length);
++            else
++                rsinput_process_data(drv, frame, frame_length);
++        }
+ 
+         consumed += frame_length;
+         avail -= frame_length;
+@@ -877,6 +936,138 @@ static int rsinput_mcu_command(struct rsinput_driver *drv, u8 sub_command, u8 wa
+     return rsinput_mcu_request(drv, CMD_COMMOD, &sub_command, 1, want, want, timeout_ms);
+ }
+ 
++static bool rsinput_link_rate_supported(unsigned int rate)
++{
++    switch (rate) {
++    case 230400:
++    case 460800:
++    case 921600:
++    case 1000000:
++        return true;
++    default:
++        return false;
++    }
++}
++
++/* Sets the host UART once everything queued has left. False when it cannot come within 1 % of rate. */
++static bool rsinput_link_set_host(struct rsinput_driver *drv, unsigned int rate)
++{
++    unsigned int actual;
++
++    serdev_device_wait_until_sent(drv->serdev, msecs_to_jiffies(MCU_WRITE_TIMEOUT_MS));
++    actual = serdev_device_set_baudrate(drv->serdev, rate);
++    drv->link_rate = rate;
++    if (abs_diff(actual, rate) * 100 > rate) {
++        dev_warn(&drv->serdev->dev, "host UART runs %u baud for %u\n", actual, rate);
++        return false;
++    }
++    return true;
++}
++
++/*
++ * Asks the MCU for rate, follows it and confirms it with GET_VERSION at the new
++ * rate (tg_switch_baud_locked). On any failure the host goes back to 115200
++ * and waits until the MCU has done the same. The caller holds step_lock and
++ * owns the link.
++ */
++static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    struct device *dev = &drv->serdev->dev;
++    u8 request[5] = { MCU_LINK_SPEED };
++    int error;
++
++    put_unaligned_le32(rate, &request[1]);
++    error = rsinput_mcu_request(drv, CMD_COMMOD, request, sizeof(request), MCU_LINK_SPEED,
++                                MCU_LINK_SPEED, MCU_LINK_REPLY_TIMEOUT_MS);
++    if (error) {
++        dev_info(dev, "mcu does not answer the link speed request (%d), link stays at %u baud\n",
++                 error, drv->link_rate);
++        return error;
++    }
++    if (mcu->reply_len < MCU_LINK_REPLY_LEN || mcu->reply[1] != MCU_LINK_SPEED_OK ||
++        get_unaligned_le32(&mcu->reply[2]) != rate) {
++        dev_warn(dev, "mcu refused %u baud (%*ph)\n", rate, (int)mcu->reply_len, mcu->reply);
++        return -EINVAL;
++    }
++
++    if (rsinput_link_set_host(drv, rate)) {
++        usleep_range(MCU_LINK_SETTLE_US, 2 * MCU_LINK_SETTLE_US);
++        for (unsigned int i = 0; i < MCU_LINK_CONFIRM_TRIES; i++) {
++            error = rsinput_mcu_command(drv, DATA_COMMOD_VERSION, DATA_COMMOD_VERSION,
++                                        MCU_LINK_CONFIRM_TIMEOUT_MS);
++            if (!error) {
++                dev_info(dev, "mcu link at %u baud\n", rate);
++                return 0;
++            }
++        }
++    }
++
++    dev_warn(dev, "no answer at %u baud, link back to %u\n", rate, MCU_BAUD_DEFAULT);
++    rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
++    msleep(MCU_LINK_FALLBACK_MS);
++    return -ETIMEDOUT;
++}
++
++/* After set_parameter at 115200: the rate of link_baud, unless the MCU did not take it before. */
++static void rsinput_link_start(struct rsinput_driver *drv)
++{
++    struct rsinput_mcu *mcu = &drv->mcu;
++    int error;
++
++    if (!drv->link_target || drv->link_failed)
++        return;
++    mutex_lock(&mcu->step_lock);
++    WRITE_ONCE(mcu->owns_link, true);
++    error = rsinput_link_switch(drv, drv->link_target);
++    WRITE_ONCE(mcu->owns_link, false);
++    mutex_unlock(&mcu->step_lock);
++    if (error) {
++        drv->link_failed = true;
++        return;
++    }
++    WRITE_ONCE(drv->last_frame, jiffies);
++    schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
++}
++
++/*
++ * Back to 115200 before an update step, so every step runs on the link the
++ * stock round trip was proven on. If the MCU does not answer, the host goes
++ * to 115200 anyway and the MCU follows after a few line errors.
++ */
++static void rsinput_link_default(struct rsinput_driver *drv)
++{
++    if (drv->link_rate == MCU_BAUD_DEFAULT)
++        return;
++    cancel_delayed_work_sync(&drv->link_watch);
++    rsinput_link_switch(drv, MCU_BAUD_DEFAULT);
++}
++
++/*
++ * While the link runs faster than 115200: no valid frame for
++ * MCU_LINK_SILENCE_MS means the MCU went back to 115200 (a reset, or its own
++ * fallback on line errors). The host follows and starts the reports again;
++ * the next power on asks for the faster rate again.
++ */
++static void rsinput_link_watch(struct work_struct *work)
++{
++    struct rsinput_driver *drv = container_of(to_delayed_work(work), struct rsinput_driver, link_watch);
++    struct rsinput_mcu *mcu = &drv->mcu;
++
++    if (drv->link_rate == MCU_BAUD_DEFAULT)
++        return;
++    if (time_before(jiffies, READ_ONCE(drv->last_frame) + msecs_to_jiffies(MCU_LINK_SILENCE_MS)) ||
++        !mutex_trylock(&mcu->step_lock)) {
++        schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
++        return;
++    }
++    dev_warn(&drv->serdev->dev, "no frame for %d ms at %u baud, link back to %u\n",
++             MCU_LINK_SILENCE_MS, drv->link_rate, MCU_BAUD_DEFAULT);
++    rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
++    rsinput_start_reports(drv);
++    mutex_unlock(&mcu->step_lock);
++}
++
+ static const char *rsinput_mcu_side_name(enum rsinput_mcu_side side)
+ {
+     static const char * const names[] = {
+@@ -1279,6 +1470,7 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+     dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
+     WRITE_ONCE(mcu->owns_link, true);
+     rsinput_release_inputs(drv);
++    rsinput_link_default(drv);
+ 
+     error = step->run(drv);
+ 
+@@ -1338,15 +1530,21 @@ static ssize_t mcu_update_show(struct device *dev, struct device_attribute *attr
+ }
+ static DEVICE_ATTR_ADMIN_RW(mcu_update);
+ 
+-static void rsinput_mcu_init(struct rsinput_driver *drv)
++/* The request and reply state, used by the update steps and by the link speed request. */
++static void rsinput_mcu_init_state(struct rsinput_driver *drv)
+ {
+     struct rsinput_mcu *mcu = &drv->mcu;
+-    int error;
+ 
+     mutex_init(&mcu->step_lock);
+     spin_lock_init(&mcu->rx_lock);
+     init_completion(&mcu->reply_done);
+     mcu->step = "none";
++}
++
++static void rsinput_mcu_init(struct rsinput_driver *drv)
++{
++    int error;
++
+     error = device_create_file(&drv->serdev->dev, &dev_attr_mcu_update);
+     if (error)
+         dev_warn(&drv->serdev->dev, "mcu_update attribute unavailable: %d\n", error);
+@@ -1577,6 +1775,13 @@ static int rsinput_probe(struct serdev_device *serdev) {
+     spin_lock_init(&drv->report_lock);
+     INIT_DELAYED_WORK(&drv->chord_work, rsinput_chord_work);
+     drv->chord_last_due = jiffies;
++    rsinput_mcu_init_state(drv);
++    INIT_DELAYED_WORK(&drv->link_watch, rsinput_link_watch);
++    drv->link_rate = MCU_BAUD_DEFAULT;
++    if (link_baud && !rsinput_link_rate_supported(link_baud))
++        dev_warn(&serdev->dev, "link_baud %u not supported, link stays at %u\n", link_baud, MCU_BAUD_DEFAULT);
++    else
++        drv->link_target = link_baud;
+ 
+     drv->invert_x = device_property_present(&serdev->dev, "invert-x");
+     drv->invert_y = device_property_present(&serdev->dev, "invert-y");
+@@ -1781,6 +1986,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
+ 
+     error = rsinput_init_commands(drv);
+     if (error < 0) {
++        cancel_delayed_work_sync(&drv->link_watch);
+         serdev_device_close(serdev);
+         /* A BTN_BACK change during init can have queued the chord. */
+         cancel_delayed_work_sync(&drv->chord_work);
+@@ -1813,6 +2019,7 @@ static void rsinput_remove(struct serdev_device *serdev) {
+     if (mcu_update)
+         device_remove_file(&serdev->dev, &dev_attr_mcu_update);
+     rsinput_paddles_stop();
++    cancel_delayed_work_sync(&drv->link_watch);
+     serdev_device_close(serdev);
+     cancel_delayed_work_sync(&drv->chord_work);
+     input_unregister_device(drv->input);
+@@ -1844,6 +2051,7 @@ static int rsinput_suspend(struct device *dev)
+     /* a pending rumble start must not fire into or after haptics suspend */
+     if (drv->rumble_work.func)
+         cancel_work_sync(&drv->rumble_work);
++    cancel_delayed_work_sync(&drv->link_watch);
+ 
+     /*
+      * Stop continuous MCU reports before the UART suspends; otherwise the
+-- 
+2.56.1
+
