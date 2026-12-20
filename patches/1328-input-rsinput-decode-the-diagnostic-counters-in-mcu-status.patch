@@ -1,0 +1,113 @@
+From 0a480bee1430d46a6ac8a23185374f01a89cffff Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:39:23 +0000
+Subject: [PATCH] input: rsinput: decode the diagnostic counters in mcu_status
+
+The diagnostic images of the modified MCU firmware (MOD_DIAG) append 164
+bytes of counters to the 0xF0 status reply: the stick read time, the
+acknowledge waits of both sensor buses per stage with their retry polls
+and failures, the debug UART output and the transmit waits, counted
+since the previous status request. Decode them into the mcu_status line
+when the reply carries them. The reply buffer grows to 192 bytes for it.
+
+Replies without the counters are decoded as before.
+---
+ drivers/input/joystick/rsinput.c | 61 +++++++++++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index add936f7f..d63885e8f 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -249,7 +249,22 @@ module_param(axis_righty_antideadzone,int,0660);
+ #define MCU_STATUS                0xF0
+ #define MCU_STATUS_REPLY_LEN      17
+ #define MCU_STATUS_TIMEOUT_MS     500
+-#define MCU_STATUS_TEXT_LEN       160
++#define MCU_STATUS_TEXT_LEN       768
++
++/*
++ * The diagnostic images of the modified firmware (MOD_DIAG, mod/src/diag/diag.c)
++ * append 164 bytes of counters since the last status request: window ms, stick
++ * reads, failed reads, read cycles min, max and sum (u64), transmit waits and
++ * their cycles (u64), printf calls, debug characters sent and dropped, then per
++ * sensor and acknowledge stage (address, command, read address, single bus)
++ * waits, polls, fails (u16) and most polls in one wait (u16), then per sensor
++ * unchanged and all-ones reads. Cycles are MCU core cycles at 72 MHz.
++ */
++#define MCU_STATUS_DIAG_REPLY_LEN (MCU_STATUS_REPLY_LEN + 164)
++#define MCU_DIAG_CYCLES_PER_US    72
++#define MCU_DIAG_SENSORS          2
++#define MCU_DIAG_STAGES           4
++#define MCU_REPLY_MAX_LEN         192
+ 
+ /*
+  * Link speed request of the modified firmware (odin3-mcu-firmware mod/src/link):
+@@ -332,7 +347,7 @@ struct rsinput_mcu {
+     spinlock_t rx_lock;
+     bool want_active;
+     u8 want[2];
+-    u8 reply[MCU_VERSION_MAX_LEN];
++    u8 reply[MCU_REPLY_MAX_LEN];
+     size_t reply_len;
+     unsigned int rx_reports;
+     struct completion reply_done;
+@@ -1565,6 +1580,41 @@ static const struct {
+     { BIT(28), "sw" }, { BIT(29), "fwdgt" }, { BIT(30), "wwdgt" }, { BIT(31), "lp" },
+ };
+ 
++static unsigned int rsinput_mcu_diag_avg_us(u64 cycles, u32 count)
++{
++    return count ? div_u64(cycles, (u64)count * MCU_DIAG_CYCLES_PER_US) : 0;
++}
++
++/* Appends the counters of a diagnostic image, acknowledge waits as waits/polls/fails/most polls. */
++static void rsinput_mcu_status_diag(char *text, size_t size, const u8 *diag)
++{
++    static const char * const sensors[MCU_DIAG_SENSORS] = { "left", "right" };
++    static const char * const stages[MCU_DIAG_STAGES] = { "address", "command", "read_address", "single" };
++    u32 reads = get_unaligned_le32(&diag[4]);
++    u32 tx_waits = get_unaligned_le32(&diag[28]);
++    const u8 *ack = &diag[52];
++    const u8 *stick = &diag[52 + MCU_DIAG_SENSORS * MCU_DIAG_STAGES * 12];
++    size_t len;
++
++    len = scnprintf(text, size,
++                    " window_ms %u reads %u read_fails %u read_us min %u avg %u max %u tx_waits %u tx_wait_us avg %u"
++                    " printf %u debug_chars %u dropped %u",
++                    get_unaligned_le32(&diag[0]), reads, get_unaligned_le32(&diag[8]),
++                    get_unaligned_le32(&diag[12]) / MCU_DIAG_CYCLES_PER_US,
++                    rsinput_mcu_diag_avg_us(get_unaligned_le64(&diag[20]), reads),
++                    get_unaligned_le32(&diag[16]) / MCU_DIAG_CYCLES_PER_US, tx_waits,
++                    rsinput_mcu_diag_avg_us(get_unaligned_le64(&diag[32]), tx_waits),
++                    get_unaligned_le32(&diag[40]), get_unaligned_le32(&diag[44]), get_unaligned_le32(&diag[48]));
++    for (unsigned int s = 0; s < MCU_DIAG_SENSORS; s++) {
++        for (unsigned int k = 0; k < MCU_DIAG_STAGES; k++, ack += 12)
++            len += scnprintf(text + len, size - len, " %s_%s %u/%u/%u/%u", sensors[s], stages[k],
++                             get_unaligned_le32(&ack[0]), get_unaligned_le32(&ack[4]),
++                             get_unaligned_le16(&ack[8]), get_unaligned_le16(&ack[10]));
++        len += scnprintf(text + len, size - len, " %s_unchanged %u %s_all_ones %u", sensors[s],
++                         get_unaligned_le32(&stick[8 * s]), sensors[s], get_unaligned_le32(&stick[8 * s + 4]));
++    }
++}
++
+ static int rsinput_mcu_status(struct rsinput_driver *drv)
+ {
+     struct rsinput_mcu *mcu = &drv->mcu;
+@@ -1600,8 +1650,11 @@ static int rsinput_mcu_status(struct rsinput_driver *drv)
+                          separator, rsinput_mcu_reset_flags[i].name);
+         separator = ",";
+     }
+-    scnprintf(mcu->status + len, sizeof(mcu->status) - len, ") fault_pc 0x%08x fault_lr 0x%08x",
+-              get_unaligned_le32(&reply[8]), get_unaligned_le32(&reply[12]));
++    len += scnprintf(mcu->status + len, sizeof(mcu->status) - len, ") fault_pc 0x%08x fault_lr 0x%08x",
++                     get_unaligned_le32(&reply[8]), get_unaligned_le32(&reply[12]));
++    if (mcu->reply_len >= MCU_STATUS_DIAG_REPLY_LEN)
++        rsinput_mcu_status_diag(mcu->status + len, sizeof(mcu->status) - len,
++                                &reply[MCU_STATUS_REPLY_LEN - 1]);
+     dev_info(dev, "mcu_status: %s\n", mcu->status);
+     return 0;
+ }
+-- 
+2.56.1
+
