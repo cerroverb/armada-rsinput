@@ -1,0 +1,157 @@
+From 48115545f9690b8f7fabd4557017ea228974f874 Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0000
+Subject: [PATCH] input: rsinput: optional frame check with a report CRC
+
+At about 3470 reports per second at 1000000 baud the line never idles long
+enough for the GENI UART to end a receive transfer, and a report that lost
+its key bytes at a transfer restart and took the head of the next frame
+instead can still match the XOR checksum. Its key bytes then come from the
+triggers, which gave ghost key presses on an Odin 3 Ultra.
+
+Add frame_check, off by default. Without it nothing changes. With it a
+report must have the exact report length, a frame that fails a check is
+dropped and the parser resyncs on the next header (as tg_parse_one in
+thor-gamepad.c, see link_baud), and the rejected frames are counted in the
+warning. With link_baud it adds a flag byte to the link speed request. A
+firmware with change 8 of odin3-mcu-firmware answers the flag after the
+rate and then appends a CRC-16/XMODEM of seq to the last data byte to every
+report at the new rate, which the driver checks with crc_itu_t. Older
+firmware ignores the byte and the stock firmware never answers 0xF1, so
+their reports keep the stock format.
+---
+ drivers/input/joystick/rsinput.c | 58 +++++++++++++++++++++++++++-----
+ 1 file changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 72139a387..626139e3a 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -74,6 +74,11 @@ static unsigned int link_baud;
+ module_param(link_baud, uint, 0444);
+ MODULE_PARM_DESC(link_baud, "Ask the MCU for 230400, 460800, 921600 or 1000000 baud after each power on (needs a firmware with the link speed request; 0 keeps 115200)");
+ 
++/* Off by default. Without it frames are checked as before. */
++static bool frame_check;
++module_param(frame_check, bool, 0444);
++MODULE_PARM_DESC(frame_check, "Take only reports of the exact length, resync after a bad frame, and with link_baud ask the MCU for a CRC in every report");
++
+ #define RSINPUT_CHORD_STEP_MS 80
+ #define RSINPUT_CHORD_QUEUE   8
+ 
+@@ -284,6 +289,10 @@ module_param(axis_righty_antideadzone,int,0660);
+ #define MCU_LINK_SPEED            0xF1
+ #define MCU_LINK_SPEED_OK         0
+ #define MCU_LINK_REPLY_LEN        6
++/* Flag byte after the rate (firmware change 8): reports at the new rate carry a CRC-16/XMODEM; answered after the rate. */
++#define MCU_LINK_FLAG_REPORT_CRC  0x01
++#define MCU_LINK_REPLY_FLAGS_LEN  7
++#define MCU_REPORT_CRC_LEN        2
+ /* The reply waits behind a report and the firmware's log of the unknown sub-command on its debug UART. */
+ #define MCU_LINK_REPLY_TIMEOUT_MS 100
+ /* The MCU switches up to about 2 ms after its reply has left. */
+@@ -406,6 +415,10 @@ struct rsinput_driver {
+     struct delayed_work link_watch;
+     /* Report frames with a valid checksum given to the input device, for report_rate. */
+     unsigned int report_frames;
++    /* The MCU took MCU_LINK_FLAG_REPORT_CRC for the current rate. */
++    bool report_crc;
++    /* Frames refused with frame_check. */
++    unsigned int frames_rejected;
+ };
+ 
+ static const unsigned int keymap[] = {
+@@ -845,6 +858,19 @@ static void rsinput_mcu_frame(struct rsinput_driver *drv, const u8 *frame, size_
+     spin_unlock(&mcu->rx_lock);
+ }
+ 
++/* The XOR checksum passes a report that lost bytes to the next frame's head; checked as tg_parse_one does a TGP CRC. */
++static bool rsinput_report_ok(struct rsinput_driver *drv, const u8 *frame, size_t payload_length)
++{
++    bool crc = READ_ONCE(drv->report_crc);
++
++    if (!frame_check || frame[FRAME_POS_CMD] != CMD_STATUS)
++        return true;
++    if (payload_length != MCU_REPORT_PAYLOAD + (crc ? MCU_REPORT_CRC_LEN : 0))
++        return false;
++    return !crc || crc_itu_t(0, &frame[FRAME_POS_SEQ], FRAME_POS_DATA_1 - FRAME_POS_SEQ + MCU_REPORT_PAYLOAD) ==
++                   get_unaligned_le16(&frame[FRAME_POS_DATA_1 + MCU_REPORT_PAYLOAD]);
++}
++
+ /*
+  * serdev makes no framing guarantee: a callback may contain part of a
+  * frame or multiple frames.
+@@ -901,14 +927,20 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
+         if (avail < frame_length)
+             break;
+ 
+-        if (compute_checksum(frame, frame_length) != frame[frame_length - 1]) {
+-            dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
++        if (compute_checksum(frame, frame_length) != frame[frame_length - 1] ||
++            !rsinput_report_ok(drv, frame, payload_length)) {
++            if (frame_check) {
++                drv->frames_rejected++;
++                dev_warn_ratelimited(&serdev->dev, "frame rejected, %u so far\n", drv->frames_rejected);
++            } else {
++                dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
++            }
+             /*
+-             * During a step the next frame may start inside this one
+-             * (a reply cut by another): resync on the next header, as
+-             * tg_parse_one does.
++             * During a step, or with frame_check, the next frame may start
++             * inside this one (a reply cut by another, or a report that lost
++             * bytes): resync on the next header, as tg_parse_one does.
+              */
+-            if (to_mcu) {
++            if (to_mcu || frame_check) {
+                 consumed++;
+                 avail--;
+                 continue;
+@@ -1039,6 +1071,7 @@ static bool rsinput_link_set_host(struct rsinput_driver *drv, unsigned int rate)
+     unsigned int actual;
+ 
+     serdev_device_wait_until_sent(drv->serdev, msecs_to_jiffies(MCU_WRITE_TIMEOUT_MS));
++    WRITE_ONCE(drv->report_crc, false);
+     actual = serdev_device_set_baudrate(drv->serdev, rate);
+     drv->link_rate = rate;
+     if (abs_diff(actual, rate) * 100 > rate) {
+@@ -1058,11 +1091,14 @@ static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate)
+ {
+     struct rsinput_mcu *mcu = &drv->mcu;
+     struct device *dev = &drv->serdev->dev;
+-    u8 request[5] = { MCU_LINK_SPEED };
++    u8 request[6] = { MCU_LINK_SPEED };
++    bool ask_crc = frame_check && rate != MCU_BAUD_DEFAULT;
++    bool crc;
+     int error;
+ 
+     put_unaligned_le32(rate, &request[1]);
+-    error = rsinput_mcu_request(drv, CMD_COMMOD, request, sizeof(request), MCU_LINK_SPEED,
++    request[5] = MCU_LINK_FLAG_REPORT_CRC;
++    error = rsinput_mcu_request(drv, CMD_COMMOD, request, ask_crc ? 6 : 5, MCU_LINK_SPEED,
+                                 MCU_LINK_SPEED, MCU_LINK_REPLY_TIMEOUT_MS);
+     if (error) {
+         dev_info(dev, "mcu does not answer the link speed request (%d), link stays at %u baud\n",
+@@ -1075,13 +1111,17 @@ static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate)
+         return -EINVAL;
+     }
+ 
++    crc = ask_crc && mcu->reply_len >= MCU_LINK_REPLY_FLAGS_LEN &&
++          (mcu->reply[MCU_LINK_REPLY_LEN] & MCU_LINK_FLAG_REPORT_CRC);
++
+     if (rsinput_link_set_host(drv, rate)) {
++        WRITE_ONCE(drv->report_crc, crc);
+         usleep_range(MCU_LINK_SETTLE_US, 2 * MCU_LINK_SETTLE_US);
+         for (unsigned int i = 0; i < MCU_LINK_CONFIRM_TRIES; i++) {
+             error = rsinput_mcu_command(drv, DATA_COMMOD_VERSION, DATA_COMMOD_VERSION,
+                                         MCU_LINK_CONFIRM_TIMEOUT_MS);
+             if (!error) {
+-                dev_info(dev, "mcu link at %u baud\n", rate);
++                dev_info(dev, "mcu link at %u baud%s\n", rate, crc ? ", reports with CRC" : "");
+                 return 0;
+             }
+         }
+-- 
+2.56.1
+

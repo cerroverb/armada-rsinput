@@ -4,7 +4,7 @@ Every three hours the workflow looks at the last 300 commits of Armada's main br
 
 On a device, the swap script in the rsinput-gyro setup reads index.json after a kernel update, checks the sha256 and the vermagic against the kernel's own rsinput.ko, and loads the module. Without a matching build it keeps Armada's driver and tries again later.
 
-The patches in patches/ add options that are off by default: mcu_update (update path for the stock MCU bootloader, with report_rate and mcu_status), and link_baud (faster link for a modified MCU firmware that answers sub-command 0xF1, with the stock firmware the link stays at 115200). A device that wants the faster link adds link_baud=1000000 to /var/lib/rsinput-gyro/module.args.
+The patches in patches/ add options that are off by default: mcu_update (update path for the stock MCU bootloader, with report_rate and mcu_status), and link_baud (faster link for a modified MCU firmware that answers sub-command 0xF1, with the stock firmware the link stays at 115200), and frame_check (exact report length, resync after a bad frame, and with link_baud a CRC in every report from a firmware that offers it). A device that wants the faster link adds link_baud=1000000 to /var/lib/rsinput-gyro/module.args.
 
 build-module.sh builds one module, update-index.py decides what to build and writes the index.
 
