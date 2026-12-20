@@ -7,8 +7,9 @@ mkdir -p repairs
 count=0
 for p in repair-patches/*.patch; do
     name=$(basename "$p")
-    [ -f "out/pr-patches/$name" ] || { echo "::error::The repair added a patch the PR branches do not have: $name"; exit 1; }
     cmp -s "$p" "out/patches/$name" && continue
+    # This repository's own patches (patches/) are fixed there in a commit of their own, not through repairs/.
+    [ -f "out/pr-patches/$name" ] || { echo "::error::The repair changed or added $name, which is not a PR patch (own patches are fixed in patches/)"; exit 1; }
     cp "$p" "repairs/$name"
     sha256sum "out/pr-patches/$name" | cut -d' ' -f1 > "repairs/$name.from"
     echo "repaired: $name"

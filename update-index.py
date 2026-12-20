@@ -83,6 +83,13 @@ pr_texts = pr_patches()
 # The PR patches as the branches hold them, for the repair step to compare against.
 write_patches(os.path.join(out_dir, "pr-patches"), pr_texts)
 patches = apply_repairs(pr_texts)
+# This repository's own patches (patches/), applied after the PR patches by name order.
+LOCAL_PATCH_DIR = os.path.join(here, "patches")
+for name in sorted(os.listdir(LOCAL_PATCH_DIR)):
+    if name in patches:
+        sys.exit(f"patches/{name} has the name of a PR patch")
+    with open(os.path.join(LOCAL_PATCH_DIR, name)) as f:
+        patches[name] = f.read()
 patch_dir = os.path.join(out_dir, "patches")
 write_patches(patch_dir, patches)
 patch_hash = hashlib.sha256("".join(n + patches[n] for n in sorted(patches)).encode()).hexdigest()
