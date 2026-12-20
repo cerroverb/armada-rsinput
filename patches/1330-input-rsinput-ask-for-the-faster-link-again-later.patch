@@ -1,0 +1,151 @@
+From 161912a9406e5fb7fef173b806a1eb5a1affa99d Mon Sep 17 00:00:00 2001
+From: cerroverb <84094990+cerroverb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0000
+Subject: [PATCH] input: rsinput: ask for the faster link again later
+
+On an Odin 3 Ultra 2 of 8 module loads with link_baud=1000000 got no
+answer to the link speed request and its second try 500 ms later, and
+the link stayed at 115200 until the next reload. The firmware takes a
+request at any later time.
+
+After both tries fail without a refusal, ask once more after 1, 2, 4, 8
+and 16 s, then keep 115200 until the module is reloaded as before. A
+refusal still ends the tries at once. An update step cancels the pending
+request. The stock firmware never answers, so with link_baud set it
+costs five more requests per load, each holding the input reports for
+the 100 ms reply window. Without link_baud nothing changes.
+---
+ drivers/input/joystick/rsinput.c | 55 +++++++++++++++++++++++++-------
+ 1 file changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 626139e3a..479f8847d 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -309,6 +309,9 @@ module_param(axis_righty_antideadzone,int,0660);
+  * there again.
+  */
+ #define MCU_LINK_RETRY_MS         500
++/* Requests still unanswered after that: asked again after 1, 2, 4, 8 and 16 s. */
++#define MCU_LINK_LATER_MS         1000
++#define MCU_LINK_LATER_TRIES      5
+ /* No valid frame this long at the faster rate: both sides go back to 115200. */
+ #define MCU_LINK_SILENCE_MS       500
+ #define MCU_LINK_WATCH_MS         250
+@@ -408,8 +411,10 @@ struct rsinput_driver {
+     unsigned int link_target;
+     /* Rate the host UART runs at. */
+     unsigned int link_rate;
+-    /* The MCU did not take link_target once: 115200 until the module is reloaded. */
++    /* The MCU refused link_target or missed every request: 115200 until the module is reloaded. */
+     bool link_failed;
++    unsigned int link_retries;
++    struct delayed_work link_retry;
+     /* jiffies of the last frame with a valid checksum. */
+     unsigned long last_frame;
+     struct delayed_work link_watch;
+@@ -1133,29 +1138,50 @@ static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate)
+     return -ETIMEDOUT;
+ }
+ 
+-/* After set_parameter at 115200: the rate of link_baud, unless the MCU did not take it before. */
+-static void rsinput_link_start(struct rsinput_driver *drv)
++/* Called with step_lock held: up to tries requests, then the watch of the faster link or the next request. */
++static void rsinput_link_ask(struct rsinput_driver *drv, unsigned int tries)
+ {
+     struct rsinput_mcu *mcu = &drv->mcu;
+     int error;
+ 
+-    if (!drv->link_target || drv->link_failed)
+-        return;
+-    mutex_lock(&mcu->step_lock);
+     WRITE_ONCE(mcu->owns_link, true);
+     error = rsinput_link_switch(drv, drv->link_target);
+-    if (error && error != -EINVAL) {
++    while (error && error != -EINVAL && --tries) {
+         msleep(MCU_LINK_RETRY_MS);
+         error = rsinput_link_switch(drv, drv->link_target);
+     }
+     WRITE_ONCE(mcu->owns_link, false);
+-    mutex_unlock(&mcu->step_lock);
+-    if (error) {
++    if (!error) {
++        drv->link_retries = 0;
++        WRITE_ONCE(drv->last_frame, jiffies);
++        schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
++    } else if (error == -EINVAL || drv->link_retries == MCU_LINK_LATER_TRIES) {
++        dev_info(&drv->serdev->dev, "link stays at %u baud until the module is reloaded\n", drv->link_rate);
+         drv->link_failed = true;
+-        return;
++    } else {
++        schedule_delayed_work(&drv->link_retry, msecs_to_jiffies(MCU_LINK_LATER_MS << drv->link_retries++));
+     }
+-    WRITE_ONCE(drv->last_frame, jiffies);
+-    schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
++}
++
++/* After set_parameter at 115200: the rate of link_baud, unless the MCU did not take it before. */
++static void rsinput_link_start(struct rsinput_driver *drv)
++{
++    if (!drv->link_target || drv->link_failed)
++        return;
++    mutex_lock(&drv->mcu.step_lock);
++    rsinput_link_ask(drv, 2);
++    mutex_unlock(&drv->mcu.step_lock);
++}
++
++/* A running update step owns the link and ends the retries until the next power on. */
++static void rsinput_link_retry(struct work_struct *work)
++{
++    struct rsinput_driver *drv = container_of(to_delayed_work(work), struct rsinput_driver, link_retry);
++
++    if (!mutex_trylock(&drv->mcu.step_lock))
++        return;
++    rsinput_link_ask(drv, 1);
++    mutex_unlock(&drv->mcu.step_lock);
+ }
+ 
+ /*
+@@ -1756,6 +1782,7 @@ static int rsinput_mcu_run(struct rsinput_driver *drv, const struct rsinput_mcu_
+     dev_info(dev, "mcu_update %s: start, input reports paused\n", step->word);
+     WRITE_ONCE(mcu->last_rx, jiffies);
+     WRITE_ONCE(mcu->owns_link, true);
++    cancel_delayed_work_sync(&drv->link_retry);
+     rsinput_release_inputs(drv);
+     if (!step->current_rate)
+         rsinput_link_default(drv);
+@@ -2090,6 +2117,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
+     drv->chord_last_due = jiffies;
+     rsinput_mcu_init_state(drv);
+     INIT_DELAYED_WORK(&drv->link_watch, rsinput_link_watch);
++    INIT_DELAYED_WORK(&drv->link_retry, rsinput_link_retry);
+     drv->link_rate = MCU_BAUD_DEFAULT;
+     if (link_baud && !rsinput_link_rate_supported(link_baud))
+         dev_warn(&serdev->dev, "link_baud %u not supported, link stays at %u\n", link_baud, MCU_BAUD_DEFAULT);
+@@ -2299,6 +2327,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
+ 
+     error = rsinput_init_commands(drv);
+     if (error < 0) {
++        cancel_delayed_work_sync(&drv->link_retry);
+         cancel_delayed_work_sync(&drv->link_watch);
+         serdev_device_close(serdev);
+         /* A BTN_BACK change during init can have queued the chord. */
+@@ -2334,6 +2363,7 @@ static void rsinput_remove(struct serdev_device *serdev) {
+         device_remove_file(&serdev->dev, &dev_attr_mcu_update);
+     }
+     rsinput_paddles_stop();
++    cancel_delayed_work_sync(&drv->link_retry);
+     cancel_delayed_work_sync(&drv->link_watch);
+     serdev_device_close(serdev);
+     cancel_delayed_work_sync(&drv->chord_work);
+@@ -2366,6 +2396,7 @@ static int rsinput_suspend(struct device *dev)
+     /* a pending rumble start must not fire into or after haptics suspend */
+     if (drv->rumble_work.func)
+         cancel_work_sync(&drv->rumble_work);
++    cancel_delayed_work_sync(&drv->link_retry);
+     cancel_delayed_work_sync(&drv->link_watch);
+ 
+     /*
+-- 
+2.56.1
+
