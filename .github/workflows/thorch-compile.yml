@@ -4,7 +4,7 @@ name: Compile Thorch's rsinput
 # uses, and against Armada's newest kernel for a test on a Thor running Armada. Artifact only, never the release.
 on:
   push:
-    branches: [thorch-compile]
+    branches: [thorch-compile, thorch-probe-fix]
 
 permissions:
   contents: read

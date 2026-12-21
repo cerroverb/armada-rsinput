@@ -770,8 +770,10 @@ static int rsinput_probe(struct serdev_device *serdev) {
     }
 
     error = serdev_device_open(serdev);
-    if (error)
-        return dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+    if (error) {
+        dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+        goto err_vdd;
+    }
 
     drv->serdev = serdev;
     drv->sequence_number = 0;
@@ -779,14 +781,18 @@ static int rsinput_probe(struct serdev_device *serdev) {
     serdev_device_set_drvdata(serdev, drv);
 
     error = serdev_device_set_baudrate(serdev, 115200);
-    if (error < 0)
-        return dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+    if (error < 0) {
+        dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+        goto err_close;
+    }
 
     serdev_device_set_flow_control(serdev, false);
 
     drv->input = devm_input_allocate_device(&serdev->dev);
-    if (!drv->input)
-        return -ENOMEM;
+    if (!drv->input) {
+        error = -ENOMEM;
+        goto err_close;
+    }
 
     drv->input->phys = "rsinput-gamepad/input0";
 
@@ -835,7 +841,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
     error = input_ff_create(drv->input, 1);
     if (error) {
         pr_err("Unable to create force feedback dev!\n");
-        return error;
+        goto err_close;
     }
 
     drv->input->ff->upload = rsinput_rumble_upload;
@@ -843,19 +849,28 @@ static int rsinput_probe(struct serdev_device *serdev) {
 
     error = input_register_device(drv->input);
     if (error)
-        return error;
+        goto err_close;
 
     serdev_device_set_client_ops(serdev, &rsinput_rx_ops);
 
     error = rsinput_init_commands(drv);
     if (error < 0) {
-        serdev_device_close(serdev);
         /* A BTN_BACK change during init can have queued the chord. */
         cancel_delayed_work_sync(&drv->chord_work);
-        return error;
+        goto err_close;
     }
 
     return 0;
+
+err_close:
+    serdev_device_close(serdev);
+err_vdd:
+    if (drv->enable_gpio)
+        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+    if (drv->reset_gpio)
+        gpiod_set_value_cansleep(drv->reset_gpio, 0);
+    regulator_disable(drv->vdd);
+    return error;
 }
 
 static void rsinput_remove(struct serdev_device *serdev) {
