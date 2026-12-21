@@ -247,6 +247,8 @@ static void rsinput_chord_send_due(struct rsinput_driver *drv)
     rsinput_chord_send(drv, &drv->chord[0]);
     drv->chord_len--;
     memmove(drv->chord, drv->chord + 1, drv->chord_len * sizeof(drv->chord[0]));
+    if (!drv->chord_len && time_after(jiffies, drv->chord_last_due))
+        drv->chord_last_due = jiffies;
     if (drv->chord_len && time_before(drv->chord[0].due, jiffies + step)) {
         unsigned long late = jiffies + step - drv->chord[0].due;
 
@@ -275,7 +277,7 @@ static void rsinput_chord_queue(struct rsinput_driver *drv, bool pressed)
     drv->chord[drv->chord_len++] = (struct rsinput_chord_step){ due, pressed ? BTN_MODE : BTN_SOUTH, pressed };
     drv->chord[drv->chord_len++] = (struct rsinput_chord_step){ due + step, pressed ? BTN_SOUTH : BTN_MODE, pressed };
     drv->chord_last_due = due + step;
-    mod_delayed_work(system_wq, &drv->chord_work, 0);
+    mod_delayed_work(system_percpu_wq, &drv->chord_work, 0);
 }
 
 static void rsinput_chord_work(struct work_struct *work)
@@ -293,7 +295,7 @@ static void rsinput_chord_work(struct work_struct *work)
     spin_unlock_irqrestore(&drv->report_lock, flags);
 
     if (more)
-        mod_delayed_work(system_wq, &drv->chord_work,
+        mod_delayed_work(system_percpu_wq, &drv->chord_work,
                          time_after(next, jiffies) ? next - jiffies : 0);
 }
 
@@ -875,6 +877,7 @@ static void rsinput_remove(struct serdev_device *serdev) {
 static int rsinput_suspend(struct device *dev)
 {
     struct rsinput_driver *drv = dev_get_drvdata(dev);
+    unsigned long flags;
     int error;
 
     /*
@@ -896,6 +899,13 @@ static int rsinput_suspend(struct device *dev)
         }
         drv->vdd_off = true;
     }
+
+    cancel_delayed_work_sync(&drv->chord_work);
+    spin_lock_irqsave(&drv->report_lock, flags);
+    drv->chord_len = 0;
+    drv->chord_guide = drv->chord_a = drv->chord_dropped = false;
+    drv->buttons = 0;
+    spin_unlock_irqrestore(&drv->report_lock, flags);
 
     return 0;
 }
