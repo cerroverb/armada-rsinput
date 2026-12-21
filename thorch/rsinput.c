@@ -396,12 +396,12 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
         return -ETIMEDOUT;
     }
 
-    /* Report every 4 ms with a 6-count change threshold (~250 Hz active polling). */
+    /* 6-count change threshold; frame_rate 0, the MCU waits frame_rate ms after every report */
     uint8_t mcu_params[] = {
         DATA_COMMOD_SET_PAR,
         0x01,
         0x00, 0x00, 0x00, 0x06,
-        0x00, 0x00, 0x00, 0x04
+        0x00, 0x00, 0x00, 0x00
     };
     error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
     if (error < 0) {
