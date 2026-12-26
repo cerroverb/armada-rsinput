@@ -16,10 +16,12 @@
 #include <linux/module.h>
 #include <linux/minmax.h>
 #include <linux/of.h>
+#include <linux/math.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <linux/platform_device.h>
 #include <uapi/linux/sched/types.h>
@@ -133,6 +135,28 @@ module_param(axis_righty_antideadzone,int,0660);
 #define MCU_VERSION_ACK_TIMEOUT_MS 200
 #define MCU_INIT_MAX_ATTEMPTS      3
 
+#define MCU_BAUD_DEFAULT          115200
+/* Link speed request of the modified firmware: 0xF1 and the rate as le32, answered with 0xF1, a status byte and the rate. */
+#define MCU_LINK_SPEED            0xF1
+#define MCU_LINK_SPEED_OK         0
+#define MCU_LINK_REPLY_LEN        6
+#define MCU_LINK_REPLY_TIMEOUT_MS 100
+#define MCU_LINK_SENT_TIMEOUT_MS  200
+/* The MCU switches up to about 2 ms after its reply has left. */
+#define MCU_LINK_SETTLE_US        5000
+#define MCU_LINK_CONFIRM_TIMEOUT_MS 40
+#define MCU_LINK_CONFIRM_TRIES    3
+/* The MCU goes back to 115200 by itself 200 ms after a switch nobody confirmed. */
+#define MCU_LINK_FALLBACK_MS      300
+/* A request during the MCU's start-up is answered too late, so ask once more. */
+#define MCU_LINK_RETRY_MS         500
+/* Still unanswered after that: asked again after 1, 2, 4, 8 and 16 s. */
+#define MCU_LINK_LATER_MS         1000
+#define MCU_LINK_LATER_TRIES      5
+/* No valid frame this long means the MCU went back to 115200. */
+#define MCU_LINK_SILENCE_MS       500
+#define MCU_LINK_WATCH_MS         250
+
 #define RSINPUT_CHORD_STEP_MS 80
 #define RSINPUT_CHORD_QUEUE   8
 
@@ -174,6 +198,19 @@ struct rsinput_driver {
     unsigned long chord_last_due;
     /* The release of a dropped press is dropped too. */
     bool chord_dropped;
+    /* link_baud when it is a supported rate, else 0. */
+    unsigned int link_target;
+    /* Rate the host UART runs at. */
+    unsigned int link_rate;
+    /* The MCU refused link_target or missed every request, not asked again until reboot. */
+    bool link_failed;
+    unsigned int link_retries;
+    struct delayed_work link_retry;
+    struct completion link_ack;
+    uint8_t link_reply[MCU_LINK_REPLY_LEN];
+    /* jiffies of the last frame with a valid checksum. */
+    unsigned long last_frame;
+    struct delayed_work link_watch;
 };
 
 static bool rumble_enable = true;
@@ -188,6 +225,10 @@ MODULE_PARM_DESC(xbox_face_codes, "Send BTN_Y for the top and BTN_X for the left
 static bool qam_chord;
 module_param(qam_chord, bool, 0644);
 MODULE_PARM_DESC(qam_chord, "Send Steam's Quick Access chord (Guide, then A) for BTN_BACK");
+
+static unsigned int link_baud;
+module_param(link_baud, uint, 0444);
+MODULE_PARM_DESC(link_baud, "Ask the MCU for 230400, 460800, 921600 or 1000000 baud after each power on (needs firmware with the link speed request; 0 keeps 115200)");
 
 static const unsigned int keymap[] = {
     BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT,
@@ -356,35 +397,159 @@ static void rsinput_power_on_mcu(struct rsinput_driver *drv) {
     msleep(100);
 }
 
+/* 0 once the MCU answered GET_VERSION, -ETIMEDOUT without an answer. */
+static int rsinput_version_handshake(struct rsinput_driver *drv, unsigned int timeout_ms) {
+    uint8_t version_request[] = {DATA_COMMOD_VERSION};
+    unsigned long left;
+    int error;
+
+    reinit_completion(&drv->version_ack);
+    drv->version_ack_pending = true;
+    smp_wmb();
+
+    error = rsinput_send_command(drv, CMD_COMMOD, version_request,
+                                 sizeof(version_request));
+    if (error < 0) {
+        drv->version_ack_pending = false;
+        dev_err(&drv->serdev->dev,
+                "Failed to request MCU version: %d\n", error);
+        return error;
+    }
+
+    left = wait_for_completion_timeout(&drv->version_ack, msecs_to_jiffies(timeout_ms));
+    drv->version_ack_pending = false;
+    return left ? 0 : -ETIMEDOUT;
+}
+
+/* Starts the reports. */
+static int rsinput_set_params(struct rsinput_driver *drv) {
+    /* 6-count change threshold, no wait after each report (the MCU sleeps this many ms after every report) */
+    uint8_t mcu_params[] = {
+        DATA_COMMOD_SET_PAR,
+        0x01,
+        0x00, 0x00, 0x00, 0x06,
+        0x00, 0x00, 0x00, 0x00
+    };
+    int error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
+
+    if (error < 0) {
+        dev_err(&drv->serdev->dev, "Failed to set MCU parameters: %d\n", error);
+        return error;
+    }
+    return 0;
+}
+
+static bool rsinput_link_rate_supported(unsigned int rate) {
+    return rate == 230400 || rate == 460800 || rate == 921600 || rate == 1000000;
+}
+
+/* False when the host UART cannot come within 1 % of rate. */
+static bool rsinput_link_set_host(struct rsinput_driver *drv, unsigned int rate) {
+    unsigned int actual;
+
+    serdev_device_wait_until_sent(drv->serdev, msecs_to_jiffies(MCU_LINK_SENT_TIMEOUT_MS));
+    actual = serdev_device_set_baudrate(drv->serdev, rate);
+    drv->link_rate = rate;
+    if (abs_diff(actual, rate) * 100 > rate) {
+        dev_warn(&drv->serdev->dev, "host UART runs %u baud for %u\n", actual, rate);
+        return false;
+    }
+    return true;
+}
+
+/* On any failure both sides are back at 115200 when this returns. */
+static int rsinput_link_switch(struct rsinput_driver *drv, unsigned int rate) {
+    struct device *dev = &drv->serdev->dev;
+    uint8_t request[5] = {MCU_LINK_SPEED};
+    int error;
+
+    put_unaligned_le32(rate, &request[1]);
+    reinit_completion(&drv->link_ack);
+    error = rsinput_send_command(drv, CMD_COMMOD, request, sizeof(request));
+    if (error < 0)
+        return error;
+    if (!wait_for_completion_timeout(&drv->link_ack, msecs_to_jiffies(MCU_LINK_REPLY_TIMEOUT_MS))) {
+        dev_info(dev, "mcu does not answer the link speed request, link stays at %u baud\n", drv->link_rate);
+        return -ETIMEDOUT;
+    }
+    if (drv->link_reply[1] != MCU_LINK_SPEED_OK || get_unaligned_le32(&drv->link_reply[2]) != rate) {
+        dev_warn(dev, "mcu refused %u baud (%*ph)\n", rate, MCU_LINK_REPLY_LEN, drv->link_reply);
+        return -EINVAL;
+    }
+
+    if (rsinput_link_set_host(drv, rate)) {
+        usleep_range(MCU_LINK_SETTLE_US, 2 * MCU_LINK_SETTLE_US);
+        for (int i = 0; i < MCU_LINK_CONFIRM_TRIES; i++) {
+            if (!rsinput_version_handshake(drv, MCU_LINK_CONFIRM_TIMEOUT_MS)) {
+                dev_info(dev, "mcu link at %u baud\n", rate);
+                return 0;
+            }
+        }
+    }
+
+    dev_warn(dev, "no answer at %u baud, link back to %u\n", rate, MCU_BAUD_DEFAULT);
+    rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
+    msleep(MCU_LINK_FALLBACK_MS);
+    return -ETIMEDOUT;
+}
+
+/* Up to tries requests, then the watch of the faster link or a later request. */
+static void rsinput_link_ask(struct rsinput_driver *drv, unsigned int tries) {
+    int error = rsinput_link_switch(drv, drv->link_target);
+
+    while (error == -ETIMEDOUT && --tries) {
+        msleep(MCU_LINK_RETRY_MS);
+        error = rsinput_link_switch(drv, drv->link_target);
+    }
+    if (!error) {
+        drv->link_retries = 0;
+        WRITE_ONCE(drv->last_frame, jiffies);
+        schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
+    } else if (error != -ETIMEDOUT || drv->link_retries == MCU_LINK_LATER_TRIES) {
+        dev_info(&drv->serdev->dev, "link stays at %u baud\n", drv->link_rate);
+        drv->link_failed = true;
+    } else {
+        schedule_delayed_work(&drv->link_retry, msecs_to_jiffies(MCU_LINK_LATER_MS << drv->link_retries++));
+    }
+}
+
+static void rsinput_link_retry(struct work_struct *work) {
+    rsinput_link_ask(container_of(to_delayed_work(work), struct rsinput_driver, link_retry), 1);
+}
+
+/* Follows the MCU back to 115200 after it reset or fell back on line errors. */
+static void rsinput_link_watch(struct work_struct *work) {
+    struct rsinput_driver *drv = container_of(to_delayed_work(work),
+                                              struct rsinput_driver, link_watch);
+
+    if (time_before(jiffies, READ_ONCE(drv->last_frame) + msecs_to_jiffies(MCU_LINK_SILENCE_MS))) {
+        schedule_delayed_work(&drv->link_watch, msecs_to_jiffies(MCU_LINK_WATCH_MS));
+        return;
+    }
+    dev_warn(&drv->serdev->dev, "no frame for %d ms at %u baud, link back to %u\n",
+             MCU_LINK_SILENCE_MS, drv->link_rate, MCU_BAUD_DEFAULT);
+    rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
+    rsinput_set_params(drv);
+}
+
 static int rsinput_init_commands(struct rsinput_driver *drv) {
     drv->rx_len = 0;
-    const unsigned long timeout = msecs_to_jiffies(MCU_VERSION_ACK_TIMEOUT_MS);
-    uint8_t version_request[] = {DATA_COMMOD_VERSION};
     int attempt;
     int error;
+
+    /* The MCU starts at 115200 after a power on. */
+    if (drv->link_rate != MCU_BAUD_DEFAULT)
+        rsinput_link_set_host(drv, MCU_BAUD_DEFAULT);
 
     for (attempt = 1; attempt <= MCU_INIT_MAX_ATTEMPTS; attempt++) {
         rsinput_power_on_mcu(drv);
 
-        reinit_completion(&drv->version_ack);
-        drv->version_ack_pending = true;
-        smp_wmb();
-
-        error = rsinput_send_command(drv, CMD_COMMOD, version_request,
-                                     sizeof(version_request));
-        if (error < 0) {
-            drv->version_ack_pending = false;
-            dev_err(&drv->serdev->dev,
-                    "Failed to request MCU version: %d\n", error);
-            return error;
-        }
-
-        if (wait_for_completion_timeout(&drv->version_ack, timeout)) {
-            drv->version_ack_pending = false;
+        error = rsinput_version_handshake(drv, MCU_VERSION_ACK_TIMEOUT_MS);
+        if (!error)
             break;
-        }
+        if (error != -ETIMEDOUT)
+            return error;
 
-        drv->version_ack_pending = false;
         dev_warn(&drv->serdev->dev,
                  "MCU version handshake timed out (attempt %d/%d)\n",
                  attempt, MCU_INIT_MAX_ATTEMPTS);
@@ -396,18 +561,11 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
         return -ETIMEDOUT;
     }
 
-    /* 6-count change threshold; frame_rate 0, the MCU waits frame_rate ms after every report */
-    uint8_t mcu_params[] = {
-        DATA_COMMOD_SET_PAR,
-        0x01,
-        0x00, 0x00, 0x00, 0x06,
-        0x00, 0x00, 0x00, 0x00
-    };
-    error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
-    if (error < 0) {
-        dev_err(&drv->serdev->dev, "Failed to set MCU parameters: %d\n", error);
+    error = rsinput_set_params(drv);
+    if (error)
         return error;
-    }
+    if (drv->link_target && !drv->link_failed)
+        rsinput_link_ask(drv, 2);
 
     return 0;
 }
@@ -438,6 +596,12 @@ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, s
             break;
         case DATA_COMMOD_SET_PAR:
             dev_info(&drv->serdev->dev, "MCU parameters set successfully\n");
+            break;
+        case MCU_LINK_SPEED:
+            if (payload_length >= MCU_LINK_REPLY_LEN) {
+                memcpy(drv->link_reply, &data[FRAME_POS_DATA_1], MCU_LINK_REPLY_LEN);
+                complete(&drv->link_ack);
+            }
             break;
         default:
             dev_warn(&drv->serdev->dev, "Unhandled CMD_COMMOD sub-command: 0x%02x\n", data[FRAME_POS_DATA_1]);
@@ -628,6 +792,7 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
             continue;
         }
 
+        WRITE_ONCE(drv->last_frame, jiffies);
         rsinput_process_data(drv, frame, frame_length);
         consumed += frame_length;
         avail -= frame_length;
@@ -701,6 +866,14 @@ static int rsinput_probe(struct serdev_device *serdev) {
     spin_lock_init(&drv->report_lock);
     INIT_DELAYED_WORK(&drv->chord_work, rsinput_chord_work);
     drv->chord_last_due = jiffies;
+    init_completion(&drv->link_ack);
+    INIT_DELAYED_WORK(&drv->link_retry, rsinput_link_retry);
+    INIT_DELAYED_WORK(&drv->link_watch, rsinput_link_watch);
+    drv->link_rate = MCU_BAUD_DEFAULT;
+    if (link_baud && !rsinput_link_rate_supported(link_baud))
+        dev_warn(&serdev->dev, "link_baud %u not supported, link stays at %u\n", link_baud, MCU_BAUD_DEFAULT);
+    else
+        drv->link_target = link_baud;
 
     drv->invert_x = device_property_present(&serdev->dev, "invert-x");
     drv->invert_y = device_property_present(&serdev->dev, "invert-y");
@@ -770,23 +943,29 @@ static int rsinput_probe(struct serdev_device *serdev) {
     }
 
     error = serdev_device_open(serdev);
-    if (error)
-        return dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+    if (error) {
+        dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+        goto err_vdd;
+    }
 
     drv->serdev = serdev;
     drv->sequence_number = 0;
 
     serdev_device_set_drvdata(serdev, drv);
 
-    error = serdev_device_set_baudrate(serdev, 115200);
-    if (error < 0)
-        return dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+    error = serdev_device_set_baudrate(serdev, MCU_BAUD_DEFAULT);
+    if (error < 0) {
+        dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+        goto err_close;
+    }
 
     serdev_device_set_flow_control(serdev, false);
 
     drv->input = devm_input_allocate_device(&serdev->dev);
-    if (!drv->input)
-        return -ENOMEM;
+    if (!drv->input) {
+        error = -ENOMEM;
+        goto err_close;
+    }
 
     drv->input->phys = "rsinput-gamepad/input0";
 
@@ -835,7 +1014,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
     error = input_ff_create(drv->input, 1);
     if (error) {
         pr_err("Unable to create force feedback dev!\n");
-        return error;
+        goto err_close;
     }
 
     drv->input->ff->upload = rsinput_rumble_upload;
@@ -843,24 +1022,34 @@ static int rsinput_probe(struct serdev_device *serdev) {
 
     error = input_register_device(drv->input);
     if (error)
-        return error;
+        goto err_close;
 
     serdev_device_set_client_ops(serdev, &rsinput_rx_ops);
 
     error = rsinput_init_commands(drv);
-    if (error < 0) {
-        serdev_device_close(serdev);
-        /* A BTN_BACK change during init can have queued the chord. */
-        cancel_delayed_work_sync(&drv->chord_work);
-        return error;
-    }
+    if (error < 0)
+        goto err_close;
 
     return 0;
+
+err_close:
+    serdev_device_close(serdev);
+    /* A BTN_BACK change during init can have queued the chord. */
+    cancel_delayed_work_sync(&drv->chord_work);
+err_vdd:
+    if (!IS_ERR_OR_NULL(drv->enable_gpio))
+        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+    if (!IS_ERR_OR_NULL(drv->reset_gpio))
+        gpiod_set_value_cansleep(drv->reset_gpio, 0);
+    regulator_disable(drv->vdd);
+    return error;
 }
 
 static void rsinput_remove(struct serdev_device *serdev) {
     struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
 
+    cancel_delayed_work_sync(&drv->link_retry);
+    cancel_delayed_work_sync(&drv->link_watch);
     serdev_device_close(serdev);
     cancel_delayed_work_sync(&drv->chord_work);
     input_unregister_device(drv->input);
@@ -879,6 +1068,9 @@ static int rsinput_suspend(struct device *dev)
     struct rsinput_driver *drv = dev_get_drvdata(dev);
     unsigned long flags;
     int error;
+
+    cancel_delayed_work_sync(&drv->link_retry);
+    cancel_delayed_work_sync(&drv->link_watch);
 
     /*
      * Quiesce the gamepad MCU across system suspend so continuous UART traffic
