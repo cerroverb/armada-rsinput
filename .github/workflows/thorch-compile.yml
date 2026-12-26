@@ -4,7 +4,7 @@ name: Compile Thorch's rsinput
 # uses, and against Armada's newest kernel for a test on a Thor running Armada. Artifact only, never the release.
 on:
   push:
-    branches: [thorch-compile, thorch-1313]
+    branches: [thorch-compile, thorch-1313, thorch-gyro]
 
 permissions:
   contents: read
@@ -43,6 +43,20 @@ jobs:
           make -s -j"$(nproc)" M=../mod-735 KBUILD_MODPOST_WARN=1 W=1 modules 2>&1 | tee ../build-735.log
           test -f ../mod-735/rsinput.ko
           ! grep -E 'rsinput\.c:[0-9]+:[0-9]+: (warning|error)' ../build-735.log
+
+      - name: FastRPC driver and SM8550 device trees with Thorch's gyro patches
+        run: |
+          set -euo pipefail
+          cd linux-7.3.5
+          for p in ../thorch/131[67]-*.patch; do git apply -p1 "$p"; done
+          ./scripts/config -m CONFIG_QCOM_FASTRPC -e CONFIG_EROFS_FS
+          make -s olddefconfig
+          grep -E '^CONFIG_(QCOM_FASTRPC=m|EROFS_FS=y)$' .config | wc -l | grep -qx 2
+          make -s -j"$(nproc)" W=1 drivers/misc/fastrpc.o
+          make -s -j"$(nproc)" DTC_FLAGS=-@ qcom/sm8550-mtp.dtb qcom/qcs8550-aim300-aiot.dtb
+          for d in sm8550-mtp qcs8550-aim300-aiot; do
+            scripts/dtc/dtc -q -I dtb -O dts "arch/arm64/boot/dts/qcom/$d.dtb" | grep -A6 'adsp-rpc-remote-heap {'
+          done
 
       - name: Armada's newest kernel (Thor test module)
         run: |

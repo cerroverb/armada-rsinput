@@ -145,6 +145,8 @@ struct rsinput_chord_step {
 struct rsinput_driver {
     struct serdev_device *serdev;
     struct input_dev *input;
+    /* Filled from userspace: only libssc can read the IMU behind the sensor DSP. */
+    struct input_dev *sensors;
     struct platform_device *platform_dev;
     struct regulator *vdd;
     bool vdd_off;
@@ -396,7 +398,7 @@ static int rsinput_init_commands(struct rsinput_driver *drv) {
         return -ETIMEDOUT;
     }
 
-    /* 6-count change threshold; frame_rate 0, the MCU waits frame_rate ms after every report */
+    /* 6-count change threshold, no wait after each report (the MCU sleeps this many ms after every report) */
     uint8_t mcu_params[] = {
         DATA_COMMOD_SET_PAR,
         0x01,
@@ -685,6 +687,94 @@ static ssize_t rumble_enable_store(struct device *dev, struct device_attribute *
 
 static DEVICE_ATTR_RW(rumble_enable);
 
+#define RSINPUT_ACCEL_RES_PER_G   4096
+#define RSINPUT_ACCEL_RANGE       32768
+#define RSINPUT_GYRO_RES_PER_DPS  16
+#define RSINPUT_GYRO_RANGE        32768
+
+static int rsinput_sensors_register(struct rsinput_driver *drv)
+{
+    struct device *dev = &drv->serdev->dev;
+    struct input_dev *sensors;
+    int error;
+
+    sensors = devm_input_allocate_device(dev);
+    if (!sensors)
+        return -ENOMEM;
+
+    sensors->name = "RSInput Motion Sensors";
+    sensors->phys = "rsinput-gamepad/input1";
+    sensors->uniq = dev_name(dev);
+    sensors->id = drv->input->id;
+
+    __set_bit(INPUT_PROP_ACCELEROMETER, sensors->propbit);
+    input_set_capability(sensors, EV_MSC, MSC_TIMESTAMP);
+
+    for (unsigned int axis = ABS_X; axis <= ABS_Z; axis++) {
+        input_set_abs_params(sensors, axis, -RSINPUT_ACCEL_RANGE, RSINPUT_ACCEL_RANGE, 0, 0);
+        input_abs_set_res(sensors, axis, RSINPUT_ACCEL_RES_PER_G);
+    }
+    for (unsigned int axis = ABS_RX; axis <= ABS_RZ; axis++) {
+        input_set_abs_params(sensors, axis, -RSINPUT_GYRO_RANGE, RSINPUT_GYRO_RANGE, 0, 0);
+        input_abs_set_res(sensors, axis, RSINPUT_GYRO_RES_PER_DPS);
+    }
+
+    error = input_register_device(sensors);
+    if (error) {
+        input_free_device(sensors);
+        return error;
+    }
+
+    /* SDL pairs the two nodes by uniq, as for hid-steam. */
+    drv->input->uniq = sensors->uniq;
+    drv->sensors = sensors;
+    return 0;
+}
+
+static ssize_t motion_sensors_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct rsinput_driver *drv = dev_get_drvdata(dev);
+
+    return sysfs_emit(buf, "%d\n", !!drv->sensors);
+}
+
+/* Two writers can hold the attribute open at once. */
+static DEFINE_MUTEX(rsinput_sensors_lock);
+
+static ssize_t motion_sensors_store(struct device *dev, struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    struct rsinput_driver *drv = dev_get_drvdata(dev);
+    bool enable;
+    int error;
+
+    error = kstrtobool(buf, &enable);
+    if (error)
+        return error;
+
+    guard(mutex)(&rsinput_sensors_lock);
+
+    if (enable && !drv->sensors) {
+        error = rsinput_sensors_register(drv);
+        if (error)
+            return error;
+    } else if (!enable && drv->sensors) {
+        input_unregister_device(drv->sensors);
+        drv->sensors = NULL;
+        drv->input->uniq = NULL;
+    }
+
+    return count;
+}
+
+static DEVICE_ATTR_RW(motion_sensors);
+
+static struct attribute *rsinput_attrs[] = {
+    &dev_attr_motion_sensors.attr,
+    NULL
+};
+ATTRIBUTE_GROUPS(rsinput);
+
 static int rsinput_probe(struct serdev_device *serdev) {
     struct rsinput_driver *drv;
     u32 gamepad_bus = 0;
@@ -770,8 +860,10 @@ static int rsinput_probe(struct serdev_device *serdev) {
     }
 
     error = serdev_device_open(serdev);
-    if (error)
-        return dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+    if (error) {
+        dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+        goto err_vdd;
+    }
 
     drv->serdev = serdev;
     drv->sequence_number = 0;
@@ -779,14 +871,18 @@ static int rsinput_probe(struct serdev_device *serdev) {
     serdev_device_set_drvdata(serdev, drv);
 
     error = serdev_device_set_baudrate(serdev, 115200);
-    if (error < 0)
-        return dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+    if (error < 0) {
+        dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+        goto err_close;
+    }
 
     serdev_device_set_flow_control(serdev, false);
 
     drv->input = devm_input_allocate_device(&serdev->dev);
-    if (!drv->input)
-        return -ENOMEM;
+    if (!drv->input) {
+        error = -ENOMEM;
+        goto err_close;
+    }
 
     drv->input->phys = "rsinput-gamepad/input0";
 
@@ -835,7 +931,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
     error = input_ff_create(drv->input, 1);
     if (error) {
         pr_err("Unable to create force feedback dev!\n");
-        return error;
+        goto err_close;
     }
 
     drv->input->ff->upload = rsinput_rumble_upload;
@@ -843,19 +939,27 @@ static int rsinput_probe(struct serdev_device *serdev) {
 
     error = input_register_device(drv->input);
     if (error)
-        return error;
+        goto err_close;
 
     serdev_device_set_client_ops(serdev, &rsinput_rx_ops);
 
     error = rsinput_init_commands(drv);
-    if (error < 0) {
-        serdev_device_close(serdev);
-        /* A BTN_BACK change during init can have queued the chord. */
-        cancel_delayed_work_sync(&drv->chord_work);
-        return error;
-    }
+    if (error < 0)
+        goto err_close;
 
     return 0;
+
+err_close:
+    serdev_device_close(serdev);
+    /* A BTN_BACK change during init can have queued the chord. */
+    cancel_delayed_work_sync(&drv->chord_work);
+err_vdd:
+    if (!IS_ERR_OR_NULL(drv->enable_gpio))
+        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+    if (!IS_ERR_OR_NULL(drv->reset_gpio))
+        gpiod_set_value_cansleep(drv->reset_gpio, 0);
+    regulator_disable(drv->vdd);
+    return error;
 }
 
 static void rsinput_remove(struct serdev_device *serdev) {
@@ -942,6 +1046,7 @@ static struct serdev_device_driver rsinput_driver = {
         .name = "rsinput",
         .of_match_table = rsinput_of_match,
         .pm = pm_sleep_ptr(&rsinput_pm_ops),
+        .dev_groups = rsinput_groups,
     },
 };
 
